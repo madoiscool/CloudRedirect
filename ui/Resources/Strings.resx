@@ -2015,4 +2015,25 @@ Are you sure?</value>
     <value>Scanning source provider...</value>
   </data>
 
+  <data name="CloudProvider_LuaCloudKey" xml:space="preserve">
+    <value>Key</value>
+  </data>
+  <data name="CloudProvider_LuaCloudUse" xml:space="preserve">
+    <value>Save key</value>
+  </data>
+  <data name="CloudProvider_LuaCloudInvalid" xml:space="preserve">
+    <value>That isn't a LuaCloud key. Copy it again from lua.tools/cloud.</value>
+  </data>
+  <data name="CloudProvider_LuaCloud" xml:space="preserve">
+    <value>LuaCloud</value>
+  </data>
+  <data name="CloudProvider_LuaCloudDescription" xml:space="preserve">
+    <value>Cloud saves hosted by lua.tools, with backups of every game. Get your key at lua.tools/cloud.</value>
+  </data>
+  <data name="CloudProvider_LuaCloudConnected" xml:space="preserve">
+    <value>LuaCloud key saved.</value>
+  </data>
+  <data name="CloudProvider_LuaCloudNoKey" xml:space="preserve">
+    <value>Paste your key from lua.tools/cloud.</value>
+  </data>
 </root>

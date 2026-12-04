@@ -31,6 +31,7 @@
                 <ComboBoxItem Content="{res:Loc CloudProvider_OneDrive}" Tag="onedrive" />
                 <ComboBoxItem Content="{res:Loc CloudProvider_R2}" Tag="r2" />
                 <ComboBoxItem Content="{res:Loc CloudProvider_S3}" Tag="s3" />
+                <ComboBoxItem Content="{res:Loc CloudProvider_LuaCloud}" Tag="luacloud" />
                 <ComboBoxItem Content="{res:Loc CloudProvider_FolderMappedDrive}" Tag="folder" />
             </ComboBox>
 
@@ -132,6 +133,34 @@
                                Content="{res:Loc CloudProvider_TestConnection}"
                                Icon="{ui:SymbolIcon PlugConnected24}"
                                Click="R2Test_Click" />
+                </StackPanel>
+            </StackPanel>
+
+            <!-- LuaCloud (lua.tools Supporters). Saved as the "s3" provider pointed at cloud.lua.tools,
+                 so the DLL needs nothing new; the page shows LuaCloud whenever the S3 creds point there. -->
+            <StackPanel x:Name="LuaCloudPanel" Visibility="Collapsed" Margin="0,0,0,24">
+                <TextBlock Text="{res:Loc CloudProvider_LuaCloud}"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                           Margin="0,0,0,8" />
+                <TextBlock Text="{res:Loc CloudProvider_LuaCloudDescription}"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,16" />
+                <TextBlock Text="{res:Loc CloudProvider_LuaCloudKey}"
+                           Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                           Margin="0,0,0,4" />
+                <PasswordBox x:Name="LuaCloudKeyBox" Margin="0,0,0,12" />
+                <StackPanel Orientation="Horizontal">
+                    <ui:Button Content="{res:Loc CloudProvider_LuaCloudUse}"
+                               Appearance="Primary"
+                               Icon="{ui:SymbolIcon Save24}"
+                               Click="LuaCloudUse_Click"
+                               Margin="0,0,8,0" />
+                    <ui:Button x:Name="LuaCloudTestButton"
+                               Content="{res:Loc CloudProvider_TestConnection}"
+                               Icon="{ui:SymbolIcon PlugConnected24}"
+                               Click="LuaCloudTest_Click" />
                 </StackPanel>
             </StackPanel>
 

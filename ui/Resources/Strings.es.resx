@@ -1711,6 +1711,27 @@ Esto puede causar pérdida de datos en algunos casos.
   <data name="CloudProvider_S3FieldsRequired" xml:space="preserve">
     <value>Access Key ID, Secret Access Key, Bucket, Endpoint y Region son obligatorios</value>
   </data>
+  <data name="CloudProvider_LuaCloud" xml:space="preserve">
+    <value>LuaCloud</value>
+  </data>
+  <data name="CloudProvider_LuaCloudDescription" xml:space="preserve">
+    <value>Guardado en la nube alojado por lua.tools, con copias de seguridad de cada juego. Consigue tu clave en lua.tools/cloud.</value>
+  </data>
+  <data name="CloudProvider_LuaCloudKey" xml:space="preserve">
+    <value>Clave</value>
+  </data>
+  <data name="CloudProvider_LuaCloudUse" xml:space="preserve">
+    <value>Guardar clave</value>
+  </data>
+  <data name="CloudProvider_LuaCloudInvalid" xml:space="preserve">
+    <value>Esa no es una clave de LuaCloud. Cópiala de nuevo desde lua.tools/cloud.</value>
+  </data>
+  <data name="CloudProvider_LuaCloudConnected" xml:space="preserve">
+    <value>Clave de LuaCloud guardada.</value>
+  </data>
+  <data name="CloudProvider_LuaCloudNoKey" xml:space="preserve">
+    <value>Pega tu clave de lua.tools/cloud.</value>
+  </data>
 
   <!-- ═══════════════════════════════════════════════════════════════════ -->
   <!-- Settings - Third Party / Providers                                  -->

@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
 using CloudRedirect.Resources;
@@ -326,11 +326,26 @@ public record CloudConfig(string Provider, string? TokenPath, string? SyncPath)
         "gdrive" => S.Get("Provider_GoogleDrive"),
         "onedrive" => S.Get("Provider_OneDrive"),
         "r2" => S.Get("Provider_R2"),
-        "s3" => S.Get("Provider_S3"),
+        "s3" => IsLuaCloudCreds(TokenPath) ? S.Get("CloudProvider_LuaCloud") : S.Get("Provider_S3"),
         "folder" => S.Get("Provider_FolderNetworkDrive"),
         "local" => S.Get("Provider_LocalOnly"),
         _ => Provider
     };
+
+    /// <summary>True when an S3 credentials file is a LuaCloud key (endpoint cloud.lua.tools).</summary>
+    public static bool IsLuaCloudCreds(string? path)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            var json = TokenFile.ReadJson(path);
+            if (string.IsNullOrEmpty(json)) return false;
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            return doc.RootElement.TryGetProperty("endpoint", out var ep) &&
+                   (ep.GetString() ?? "").Contains("cloud.lua.tools", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
 
     public bool IsFolder => Provider == "folder";
     public bool IsLocal => Provider == "local";

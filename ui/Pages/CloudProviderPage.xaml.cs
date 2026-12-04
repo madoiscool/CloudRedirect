@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -45,7 +45,8 @@ public partial class CloudProviderPage : Page
         string DefaultLocalPath,
         string PathTextOverride,
         Services.TokenStatus? TokenStatus,
-        int UploadInFlightMb);
+        int UploadInFlightMb,
+        bool IsLuaCloud);
 
     // M14: Read config + token status off UI thread to avoid disk/DPAPI stall.
     private async Task LoadCurrentConfigAsync()
@@ -75,7 +76,9 @@ public partial class CloudProviderPage : Page
                 if (config?.TokenPath != null && config.Provider is not "r2" and not "s3")
                     tokenStatus = Services.OAuthService.CheckTokenStatus(config.TokenPath);
 
-                return new LoadedConfigSnapshot(config, defaultLocal, pathOverride, tokenStatus, ReadUploadInFlightMb());
+                bool isLuaCloud = config?.Provider == "s3" && IsLuaCloudCreds(GetS3CredentialPath());
+
+                return new LoadedConfigSnapshot(config, defaultLocal, pathOverride, tokenStatus, ReadUploadInFlightMb(), isLuaCloud);
             });
 
             ApplyLoadedSnapshot(snapshot);
@@ -104,9 +107,11 @@ public partial class CloudProviderPage : Page
             return;
         }
 
+        // LuaCloud is saved as "s3"; show it as its own entry when the S3 creds point at it.
+        var shownTag = snap.IsLuaCloud ? "luacloud" : snap.Config.Provider;
         for (int i = 0; i < ProviderCombo.Items.Count; i++)
         {
-            if (ProviderCombo.Items[i] is ComboBoxItem item && item.Tag as string == snap.Config.Provider)
+            if (ProviderCombo.Items[i] is ComboBoxItem item && item.Tag as string == shownTag)
             {
                 ProviderCombo.SelectedIndex = i;
                 break;
@@ -167,7 +172,7 @@ public partial class CloudProviderPage : Page
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                     "CloudRedirect", "r2_credentials.json");
             }
-            else if (tag == "s3")
+            else if (tag is "s3" or "luacloud")
             {
                 TokenPathBox.Text = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -203,6 +208,7 @@ public partial class CloudProviderPage : Page
         bool needsOAuth = tag is "gdrive" or "onedrive";
         bool isR2 = tag == "r2";
         bool isS3 = tag == "s3";
+        bool isLuaCloud = tag == "luacloud";
         bool isFolder = tag == "folder";
         bool needsPathRow = needsOAuth || isFolder; // R2/S3 hide the path row
 
@@ -222,6 +228,7 @@ public partial class CloudProviderPage : Page
         R2CredentialsPanel.Visibility = isR2 ? Visibility.Visible : Visibility.Collapsed;
         // S3-compatible credential entry panel.
         S3CredentialsPanel.Visibility = isS3 ? Visibility.Visible : Visibility.Collapsed;
+        LuaCloudPanel.Visibility = isLuaCloud ? Visibility.Visible : Visibility.Collapsed;
 
         // Update labels based on provider type
         if (isFolder)
@@ -241,6 +248,10 @@ public partial class CloudProviderPage : Page
             PathHint.Text = "";
             // Load existing creds into the fields if the file exists.
             LoadS3CredentialFields();
+        }
+        else if (isLuaCloud)
+        {
+            PathHint.Text = "";
         }
         else if (needsOAuth)
         {
@@ -454,7 +465,12 @@ public partial class CloudProviderPage : Page
     private string GetSelectedProvider()
     {
         if (ProviderCombo.SelectedItem is ComboBoxItem item)
-            return item.Tag as string ?? "folder";
+            return item.Tag as string switch
+            {
+                "luacloud" => "s3", // LuaCloud is the S3 provider pointed at cloud.lua.tools
+                string t => t,
+                null => "folder",
+            };
         return "folder";
     }
 
@@ -508,6 +524,14 @@ public partial class CloudProviderPage : Page
                 AuthStatus.Text = S.Get("CloudProvider_R2CredFound");
                 AuthIcon.Symbol = Wpf.Ui.Controls.SymbolRegular.ShieldCheckmark24;
             }
+            return;
+        }
+
+        if (tag == "luacloud")
+        {
+            bool ok = IsLuaCloudCreds(GetS3CredentialPath());
+            AuthStatus.Text = S.Get(ok ? "CloudProvider_LuaCloudConnected" : "CloudProvider_LuaCloudNoKey");
+            AuthIcon.Symbol = ok ? Wpf.Ui.Controls.SymbolRegular.ShieldCheckmark24 : Wpf.Ui.Controls.SymbolRegular.ShieldKeyhole24;
             return;
         }
 
@@ -804,6 +828,51 @@ public partial class CloudProviderPage : Page
         }
         catch { }
     }
+
+    /// <summary>
+    /// LuaCloud key = "lc_" + base64url("userId:keyId:secret"), issued at lua.tools/cloud.
+    /// LuaCloud is plain S3 behind cloud.lua.tools, with the user's folder as key prefix.
+    /// </summary>
+    private async void LuaCloudUse_Click(object sender, RoutedEventArgs e)
+    {
+        string[]? parts = null;
+        var token = LuaCloudKeyBox.Password?.Trim() ?? "";
+        if (token.StartsWith("lc_"))
+        {
+            try
+            {
+                var b64 = token[3..].Replace('-', '+').Replace('_', '/');
+                b64 = b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '=');
+                parts = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64)).Split(':');
+            }
+            catch (FormatException) { }
+        }
+        if (parts is not { Length: 3 } || parts.Any(string.IsNullOrEmpty))
+        {
+            await Services.Dialog.ShowWarningAsync(S.Get("CloudProvider_S3CredTitle"),
+                S.Get("CloudProvider_LuaCloudInvalid"));
+            return;
+        }
+
+        S3EndpointBox.Text = "https://cloud.lua.tools";
+        S3BucketBox.Text = "luacloud";
+        S3RegionBox.Text = "auto";
+        S3KeyPrefixBox.Text = parts[0];
+        S3AccessKeyBox.Text = parts[1];
+        S3SecretKeyBox.Password = parts[2];
+        S3CaCertBox.Text = "";
+        S3SignPayloadCheck.IsChecked = false;
+        S3InsecureHttpCheck.IsChecked = false;
+        S3InsecureTlsCheck.IsChecked = false;
+        LuaCloudKeyBox.Password = "";
+        if (!await SaveS3CredsAsync()) return;
+        UpdateAuthStatus();
+    }
+
+    private async void LuaCloudTest_Click(object sender, RoutedEventArgs e) =>
+        await TestConnectionAsync("s3", LuaCloudTestButton, () => Task.FromResult(IsLuaCloudCreds(GetS3CredentialPath())));
+
+    private static bool IsLuaCloudCreds(string path) => Services.CloudConfig.IsLuaCloudCreds(path);
 
     private async void S3SaveCreds_Click(object sender, RoutedEventArgs e)
     {

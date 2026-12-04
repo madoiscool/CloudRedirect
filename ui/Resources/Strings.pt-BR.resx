@@ -1715,6 +1715,27 @@ Tem certeza?</value>
   <data name="CloudProvider_S3FieldsRequired" xml:space="preserve">
     <value>Access Key ID, Secret Access Key, Bucket, Endpoint e Region são obrigatórios</value>
   </data>
+  <data name="CloudProvider_LuaCloud" xml:space="preserve">
+    <value>LuaCloud</value>
+  </data>
+  <data name="CloudProvider_LuaCloudDescription" xml:space="preserve">
+    <value>Saves na nuvem hospedados pelo lua.tools, com backups de cada jogo. Pegue sua chave em lua.tools/cloud.</value>
+  </data>
+  <data name="CloudProvider_LuaCloudKey" xml:space="preserve">
+    <value>Chave</value>
+  </data>
+  <data name="CloudProvider_LuaCloudUse" xml:space="preserve">
+    <value>Salvar chave</value>
+  </data>
+  <data name="CloudProvider_LuaCloudInvalid" xml:space="preserve">
+    <value>Isso não é uma chave do LuaCloud. Copie-a novamente em lua.tools/cloud.</value>
+  </data>
+  <data name="CloudProvider_LuaCloudConnected" xml:space="preserve">
+    <value>Chave do LuaCloud salva.</value>
+  </data>
+  <data name="CloudProvider_LuaCloudNoKey" xml:space="preserve">
+    <value>Cole sua chave de lua.tools/cloud.</value>
+  </data>
 
   <!-- ═══════════════════════════════════════════════════════════════════ -->
   <!-- Settings - Mode / Provider / Language                                -->

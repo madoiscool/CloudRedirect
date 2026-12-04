@@ -666,6 +666,27 @@
   <data name="CloudProvider_S3FieldsRequired" xml:space="preserve">
     <value>Access Key ID、Secret Access Key、存储桶、端点和区域为必填项</value>
   </data>
+  <data name="CloudProvider_LuaCloud" xml:space="preserve">
+    <value>LuaCloud</value>
+  </data>
+  <data name="CloudProvider_LuaCloudDescription" xml:space="preserve">
+    <value>由 lua.tools 托管的云存档，每个游戏都有备份。在 lua.tools/cloud 获取你的密钥。</value>
+  </data>
+  <data name="CloudProvider_LuaCloudKey" xml:space="preserve">
+    <value>密钥</value>
+  </data>
+  <data name="CloudProvider_LuaCloudUse" xml:space="preserve">
+    <value>保存密钥</value>
+  </data>
+  <data name="CloudProvider_LuaCloudInvalid" xml:space="preserve">
+    <value>这不是有效的 LuaCloud 密钥。请从 lua.tools/cloud 重新复制。</value>
+  </data>
+  <data name="CloudProvider_LuaCloudConnected" xml:space="preserve">
+    <value>LuaCloud 密钥已保存。</value>
+  </data>
+  <data name="CloudProvider_LuaCloudNoKey" xml:space="preserve">
+    <value>请粘贴你在 lua.tools/cloud 获取的密钥。</value>
+  </data>
   <data name="CloudProvider_LocalOnly" xml:space="preserve">
     <value>仅本地（无云同步）</value>
   </data>
