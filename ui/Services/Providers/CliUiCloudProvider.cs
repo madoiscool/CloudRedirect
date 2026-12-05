@@ -209,13 +209,20 @@ internal sealed class CliUiCloudProvider : IUiCloudProvider
 
     /// <summary>
     /// Real signed bucket request (lists account 0), so bad keys/endpoint fail --
-    /// unlike auth-status, which only parses the credential file. Null = OK.
+    /// unlike auth-status, which only parses the credential file. Error null = OK.
+    /// Notice: what the server says about the account even when it works (LuaCloud read-only, full).
     /// </summary>
-    public async Task<string?> TestConnectionAsync(CancellationToken cancel)
+    public async Task<(string? Error, string? Notice)> TestConnectionAsync(CancellationToken cancel)
     {
         var result = await RunCliAsync($"list-remote-app-ids {_provider} 0", cancel);
-        if (result.ExitCode == 0) return null;
-        return TryGetError(result.Output) ?? $"CLI exited with code {result.ExitCode}";
+        if (result.ExitCode != 0)
+            return (TryGetError(result.Output) ?? $"CLI exited with code {result.ExitCode}", null);
+        try
+        {
+            using var doc = JsonDocument.Parse(result.Output);
+            return (null, doc.RootElement.TryGetProperty("notice", out var n) ? n.GetString() : null);
+        }
+        catch (JsonException) { return (null, null); }
     }
 
     private async Task<(int ExitCode, string Output)> RunCliAsync(string arguments, CancellationToken cancel)

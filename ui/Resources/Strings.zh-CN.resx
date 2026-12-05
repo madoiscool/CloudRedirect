@@ -687,6 +687,9 @@
   <data name="CloudProvider_LuaCloudNoKey" xml:space="preserve">
     <value>请粘贴你在 lua.tools/cloud 获取的密钥。</value>
   </data>
+  <data name="CloudProvider_LuaCloudMigrateHint" xml:space="preserve">
+    <value>已经在用 Google Drive、OneDrive 或 R2？先保存密钥，然后打开“迁移”把存档复制到 LuaCloud，再启动游戏。</value>
+  </data>
   <data name="CloudProvider_LocalOnly" xml:space="preserve">
     <value>仅本地（无云同步）</value>
   </data>

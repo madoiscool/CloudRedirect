@@ -675,11 +675,11 @@ public partial class CloudProviderPage : Page
         AuthStatus.Text = S.Get("CloudProvider_Testing");
         AuthIcon.Symbol = Wpf.Ui.Controls.SymbolRegular.ShieldKeyhole24;
 
-        string? error;
+        string? error, notice = null;
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            error = await new Services.Providers.CliUiCloudProvider(provider, null).TestConnectionAsync(cts.Token);
+            (error, notice) = await new Services.Providers.CliUiCloudProvider(provider, null).TestConnectionAsync(cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -690,12 +690,13 @@ public partial class CloudProviderPage : Page
             button.IsEnabled = true;
         }
 
-        AuthStatus.Text = error == null
-            ? S.Get("CloudProvider_TestOk")
-            : S.Format("CloudProvider_TestFailed", error);
-        AuthIcon.Symbol = error == null
-            ? Wpf.Ui.Controls.SymbolRegular.ShieldCheckmark24
-            : Wpf.Ui.Controls.SymbolRegular.ShieldDismiss24;
+        // Connected but the server has something to say (LuaCloud read-only or full): its own words, as a warning.
+        AuthStatus.Text = error != null ? S.Format("CloudProvider_TestFailed", error)
+            : !string.IsNullOrEmpty(notice) ? notice
+            : S.Get("CloudProvider_TestOk");
+        AuthIcon.Symbol = error != null ? Wpf.Ui.Controls.SymbolRegular.ShieldDismiss24
+            : !string.IsNullOrEmpty(notice) ? Wpf.Ui.Controls.SymbolRegular.Warning24
+            : Wpf.Ui.Controls.SymbolRegular.ShieldCheckmark24;
     }
 
     private async Task<bool> SaveR2CredsAsync()

@@ -146,6 +146,10 @@
                 <TextBlock Text="{res:Loc CloudProvider_LuaCloudDescription}"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                            TextWrapping="Wrap"
+                           Margin="0,0,0,8" />
+                <TextBlock Text="{res:Loc CloudProvider_LuaCloudMigrateHint}"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           TextWrapping="Wrap"
                            Margin="0,0,0,16" />
                 <TextBlock Text="{res:Loc CloudProvider_LuaCloudKey}"
                            Foreground="{DynamicResource TextFillColorPrimaryBrush}"

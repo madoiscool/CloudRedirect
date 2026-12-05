@@ -464,6 +464,12 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
 endif()
 
 # Individually-guarded tests, so a partial tests/ tree still builds.
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/migrate_order_tests.cpp)
+    add_executable(migrate_order_tests tests/migrate_order_tests.cpp)
+    target_include_directories(migrate_order_tests PRIVATE src/common)
+    add_test(NAME migrate_order_tests COMMAND migrate_order_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/pending_ops_journal_tests.cpp
    AND NOT TARGET pending_ops_journal_tests)
     add_executable(pending_ops_journal_tests

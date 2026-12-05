@@ -1736,6 +1736,9 @@ Tem certeza?</value>
   <data name="CloudProvider_LuaCloudNoKey" xml:space="preserve">
     <value>Cole sua chave de lua.tools/cloud.</value>
   </data>
+  <data name="CloudProvider_LuaCloudMigrateHint" xml:space="preserve">
+    <value>Já usa Google Drive, OneDrive ou R2? Salve sua chave, depois abra Migração e copie seus saves para o LuaCloud antes de abrir um jogo.</value>
+  </data>
 
   <!-- ═══════════════════════════════════════════════════════════════════ -->
   <!-- Settings - Mode / Provider / Language                                -->

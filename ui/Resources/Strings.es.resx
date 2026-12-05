@@ -1732,6 +1732,9 @@ Esto puede causar pérdida de datos en algunos casos.
   <data name="CloudProvider_LuaCloudNoKey" xml:space="preserve">
     <value>Pega tu clave de lua.tools/cloud.</value>
   </data>
+  <data name="CloudProvider_LuaCloudMigrateHint" xml:space="preserve">
+    <value>¿Ya usas Google Drive, OneDrive o R2? Guarda tu clave, luego abre Migración y copia tus partidas a LuaCloud antes de iniciar un juego.</value>
+  </data>
 
   <!-- ═══════════════════════════════════════════════════════════════════ -->
   <!-- Settings - Third Party / Providers                                  -->

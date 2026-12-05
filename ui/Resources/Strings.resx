@@ -2036,4 +2036,7 @@ Are you sure?</value>
   <data name="CloudProvider_LuaCloudNoKey" xml:space="preserve">
     <value>Paste your key from lua.tools/cloud.</value>
   </data>
+  <data name="CloudProvider_LuaCloudMigrateHint" xml:space="preserve">
+    <value>Already using Google Drive, OneDrive or R2? Save your key, then open Migration and copy your saves to LuaCloud before launching a game.</value>
+  </data>
 </root>

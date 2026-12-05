@@ -25,6 +25,7 @@
 #include <atomic>
 #include <algorithm>
 #include <unordered_set>
+#include "migrate_order.h"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -51,6 +52,10 @@ static std::string GetConfigDir() {
 #else
     return XdgConfigHome() + "/CloudRedirect/";
 #endif
+}
+
+static std::string WithDetail(const char* what, const std::string& detail) {
+    return detail.empty() ? std::string(what) : std::string(what) + ": " + detail;
 }
 
 static std::string GetTokenPath(const std::string& provider) {
@@ -255,9 +260,11 @@ std::string CmdListRemoteAppIds(const std::string& provider, const std::string& 
     std::string prefix = accountId + "/";
     std::vector<std::string> folders;
     if (!prov->ListSubfoldersChecked(prefix, folders)) {
+        std::string detail = prov->LastError();
         prov->Shutdown();
-        return JsonError("Failed to list apps for account " + accountId);
+        return JsonError(WithDetail(("Failed to list apps for account " + accountId).c_str(), detail));
     }
+    std::string notice = prov->Notice();
     prov->Shutdown();
     
     // Build JSON array of app IDs
@@ -271,10 +278,12 @@ std::string CmdListRemoteAppIds(const std::string& provider, const std::string& 
     }
     ids << "]";
     
-    return JsonObject({
+    std::vector<std::pair<std::string, std::string>> out = {
         {"success", JsonBool(true)},
         {"app_ids", ids.str()}
-    });
+    };
+    if (!notice.empty()) out.push_back({"notice", JsonString(notice)});
+    return JsonObject(out);
 }
 
 std::string CmdListRemoteAppFiles(const std::string& provider, const std::string& accountId, const std::string& appId) {
@@ -1150,6 +1159,9 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
         }
     }
 
+    MigrateOrder::Sort(realFiles.begin(), realFiles.end(),
+                       [](const ICloudProvider::FileInfo& f) -> const std::string& { return f.path; });
+
     int64_t total = static_cast<int64_t>(realFiles.size());
     emitLine(JsonObject({{"type", JsonString("start")}, {"total", JsonInt(total)}}));
 
@@ -1181,7 +1193,7 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
                                  {"file", JsonString(f.path)},
                                  {"done", JsonInt(done)},
                                  {"total", JsonInt(total)},
-                                 {"message", JsonString("Existence check failed")}}));
+                                 {"message", JsonString(WithDetail("Existence check failed", dst->LastError()))}}));
             continue;
         }
 
@@ -1193,7 +1205,7 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
                                  {"file", JsonString(f.path)},
                                  {"done", JsonInt(done)},
                                  {"total", JsonInt(total)},
-                                 {"message", JsonString("Download failed")}}));
+                                 {"message", JsonString(WithDetail("Download failed", src->LastError()))}}));
             continue;
         }
 
@@ -1204,7 +1216,16 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
                                  {"file", JsonString(f.path)},
                                  {"done", JsonInt(done)},
                                  {"total", JsonInt(total)},
-                                 {"message", JsonString("Upload failed")}}));
+                                 {"message", JsonString(WithDetail("Upload failed", dst->LastError()))}}));
+            // The destination says it isn't taking uploads (LuaCloud read-only or full): every
+            // remaining file would fail the same way, so stop and say why.
+            std::string notice = dst->Notice();
+            if (!notice.empty()) {
+                src->Shutdown();
+                dst->Shutdown();
+                emitLine(JsonObject({{"type", JsonString("error")}, {"message", JsonString(notice)}}));
+                return 1;
+            }
             continue;
         }
 

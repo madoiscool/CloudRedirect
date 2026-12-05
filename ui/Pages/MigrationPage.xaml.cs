@@ -47,8 +47,9 @@ public partial class MigrationPage : Page
     {
         SourceCombo.Items.Clear();
         DestCombo.Items.Clear();
-        foreach (var (key, label) in Providers)
+        foreach (var (key, _) in Providers)
         {
+            var label = GetProviderLabel(key); // "LuaCloud" when the S3 creds are a LuaCloud key
             SourceCombo.Items.Add(new ComboBoxItem { Content = label, Tag = key });
             DestCombo.Items.Add(new ComboBoxItem { Content = label, Tag = key });
         }
@@ -658,7 +659,10 @@ public partial class MigrationPage : Page
             ? $"{result.Done} / {result.Total} files ({result.Failed} failed)"
             : $"{result.Done} / {result.Total} files";
 
-        if (!string.IsNullOrEmpty(result.CurrentFile))
+        // Show why files fail while it runs, not only at the end.
+        if (result.Failed > 0 && !string.IsNullOrEmpty(result.LastError))
+            ProgressDetail.Text = result.LastError;
+        else if (!string.IsNullOrEmpty(result.CurrentFile))
             ProgressDetail.Text = result.CurrentFile;
 
         ProgressSpeed.Text = ComputeSpeedEta(result, sw);
@@ -887,7 +891,7 @@ public partial class MigrationPage : Page
         "gdrive" => "Google Drive",
         "onedrive" => "OneDrive",
         "r2" => "Cloudflare R2",
-        "s3" => "S3 Compatible",
+        "s3" => CloudConfig.IsLuaCloudCreds(ResolveTokenPath("s3")) ? S.Get("CloudProvider_LuaCloud") : "S3 Compatible",
         _ => key
     };
 
