@@ -931,6 +931,9 @@ void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider
     // would underflow it; the counter self-balances across restart.
 
     g_provider = std::move(provider);
+    if (g_provider && !g_localRoot.empty()) {
+        g_provider->SetLocalCacheDir(g_localRoot + "storage");
+    }
 
     ManifestStore_Init(g_localRoot, g_provider.get());
     TokenStore_Init(g_localRoot, g_provider.get());
@@ -2066,7 +2069,8 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
     }
 
     // Keep-set from authoritative cloud state (not local manifest, which is often incomplete).
-    CloudStorage::StateFetchResult cloudState = FetchCloudState(accountId, appId);
+    // Reuse the serve cache populated right before GC by PublishCloudState when running post-publish.
+    CloudStorage::StateFetchResult cloudState = FetchCloudStateForServe(accountId, appId);
     if (cloudState.status != CloudStorage::StateFetchStatus::Ok) {
         LOG("[GC] app=%u: cloud state unavailable (status=%d) -- refusing GC to avoid deleting referenced blobs",
             appId, (int)cloudState.status);

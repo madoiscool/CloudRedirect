@@ -1305,9 +1305,11 @@ RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBo
     EnsureSaveFilesInjected(appId);
 
     // Fetch cloud state (SHAs for cache-first restore + session management).
+    // Reuse serve cache populated by the preceding GetAppFileChangelist; the
+    // session-acquire retry path below still performs a live fetch on failure.
     CloudStorage::StateFetchResult stateResult;
     if (CloudStorage::IsCloudActive()) {
-        stateResult = CloudStorage::FetchCloudState(accountId, appId);
+        stateResult = CloudStorage::FetchCloudStateForServe(accountId, appId);
     }
 
     ConsumeConflictLocalChoice(appId);
@@ -2135,6 +2137,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         }
 
         bool publishSucceeded = false;
+        bool shouldRunAutoGc = false;
         constexpr int kMaxAttempts = 4;
         constexpr int kBaseDelayMs = 2000;
         for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
@@ -2209,6 +2212,14 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
                 mergeIn.uploadMeta[filename] = std::move(bm);
             }
 
+            bool hadOverwrites = false;
+            for (const auto& filename : *uploadsCopy) {
+                if (!IsReservedBlobFilename(filename) &&
+                    publishState.files.count(filename) > 0) {
+                    hadOverwrites = true;
+                    break;
+                }
+            }
             size_t cloudBefore = publishState.files.size();
             publishState.files = CloudIntercept::MergeBatchIntoPublishState(
                 std::move(publishState.files), mergeIn);
@@ -2265,6 +2276,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
                     CloudStorage::SaveManifestLocal(accountId, appId, m);
                 }
                 publishSucceeded = true;
+                shouldRunAutoGc = !deletesCopy->empty() || !evicted.empty() || hadOverwrites;
                 PendingOpsJournal::RecordUploadBatchEnd(accountId, appId);
                 break;
             }
@@ -2282,9 +2294,29 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         }
         // Resolve the barrier BEFORE GC — session release must not wait on housekeeping.
         publishPromise.set_value();
-        // GC is best-effort housekeeping; runs after the barrier is released.
-        if (publishSucceeded)
-            CloudStorage::GarbageCollectBlobs(accountId, appId);
+        // GC is best-effort housekeeping; run only when orphans could exist
+        // (deletes, evictions, or overwrites) and at most once every 30 min per app.
+        if (publishSucceeded && shouldRunAutoGc) {
+            static std::mutex s_autoGcMtx;
+            static std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> s_lastAutoGc;
+            static constexpr auto kAutoGcInterval = std::chrono::minutes(30);
+            const uint64_t gcKey = MakeAppAccountKey(accountId, appId);
+            bool runGc = false;
+            {
+                std::lock_guard<std::mutex> gcLock(s_autoGcMtx);
+                auto now = std::chrono::steady_clock::now();
+                auto it = s_lastAutoGc.find(gcKey);
+                if (it == s_lastAutoGc.end() || (now - it->second) >= kAutoGcInterval) {
+                    s_lastAutoGc[gcKey] = now;
+                    runGc = true;
+                }
+            }
+            if (runGc) {
+                CloudStorage::GarbageCollectBlobs(accountId, appId);
+            } else {
+                LOG("[NS] CompleteBatch(pub) app=%u: skipping auto-GC (throttled)", appId);
+            }
+        }
     }).detach();
 
     BatchTracker_Clear(accountId, appId, batch.batchId);

@@ -137,6 +137,17 @@ static void InvalidateServeCache(uint32_t accountId, uint32_t appId) {
     g_serveCache.erase(ServeCacheKey(accountId, appId));
 }
 
+static bool TryGetRecentServeCache(uint32_t accountId, uint32_t appId,
+                                   int64_t maxAgeMs, StateFetchResult& out) {
+    std::lock_guard<std::mutex> lk(g_serveCacheMtx);
+    auto it = g_serveCache.find(ServeCacheKey(accountId, appId));
+    if (it == g_serveCache.end()) return false;
+    int64_t ageMs = NowMs() - it->second.fetchedAtMs;
+    if (ageMs < 0 || ageMs >= maxAgeMs) return false;
+    out = it->second.result;
+    return true;
+}
+
 // Update serve cache. Reject lower-CN out-of-order completions while entry is fresh.
 static constexpr int64_t kConcurrentFetchWindowMs = 10000;
 static void RefreshServeCache(uint32_t accountId, uint32_t appId,
@@ -622,12 +633,15 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
         return false;
     }
 
-    // Refuse to move the changenumber backward, like the real server. Re-fetch the
-    // cloud CN and reject a stale RMW (e.g. the session lock republish) that would
-    // clobber a newer CN another machine published in the window. Equal CN is fine.
+    // Refuse to move the changenumber backward, like the real server. Reuse a
+    // very recent authoritative observation (<= 5s) when callers just fetched
+    // state right before publishing; otherwise re-fetch live. Equal CN is fine.
     {
-        auto current = FetchCloudStateLive(accountId, appId,
-                                           /*allowLegacyMigration=*/false);
+        StateFetchResult current;
+        if (!TryGetRecentServeCache(accountId, appId, /*maxAgeMs=*/5000, current)) {
+            current = FetchCloudStateLive(accountId, appId,
+                                          /*allowLegacyMigration=*/false);
+        }
         if (current.status == StateFetchStatus::Ok && current.state.cn > verified.cn) {
             LOG("[AppState] PublishCloudState app %u: REFUSED -- cloud CN=%llu is newer than "
                 "publish CN=%llu (would regress changelist); leaving cloud state intact",
@@ -656,18 +670,19 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
         return false;
     }
 
-    // Keep cn.cloudredirect in sync for lightweight CN probes.
-    if (state.cn > 0) {
-        std::string cnStr = std::to_string(state.cn);
+    // Keep cn.cloudredirect in sync for legacy clients on real CN publishes.
+    // Session lock updates (lockOnly=true) never change CN, so skip the extra upload.
+    if (!lockOnly && verified.cn > 0) {
+        std::string cnStr = std::to_string(verified.cn);
         std::string cnPath = CloudMetadataPath(accountId, appId,
             CloudIntercept::kCNFilename);
         g_stateProvider->Upload(cnPath,
             reinterpret_cast<const uint8_t*>(cnStr.data()), cnStr.size());
     }
 
-    // A local mutation just landed: the serve cache's snapshot is now stale.
-    // Drop it so the next serve read re-fetches (and re-warms with the new cn).
-    InvalidateServeCache(accountId, appId);
+    // Refresh the serve cache with the state we just published so immediate
+    // readers (e.g. GC, download serve) avoid re-downloading it.
+    RefreshServeCache(accountId, appId, { StateFetchStatus::Ok, verified });
 
     LOG("[AppState] PublishCloudState app %u: published CN=%llu, %zu files",
         appId, verified.cn, verified.files.size());

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -754,6 +755,250 @@ void TestPrefetchStateFilesNegativeCachesMissingApps() {
     CHECK(app300ListCount == 0);
 }
 
+// 15. Persistent ID + metadata cache with Changes API avoids all files.list and
+//     download calls on warm restart, and Shutdown() never resurrects a deleted cache dir.
+void TestPersistentCacheAndChangesApiAvoidStartupQueries() {
+    auto cacheDir = std::filesystem::temp_directory_path() / "cr_test_gdrive_cache_15";
+    std::error_code ec;
+    std::filesystem::remove_all(cacheDir, ec);
+    std::filesystem::create_directories(cacheDir, ec);
+    std::string cacheDirStr = cacheDir.string();
+
+    // Instance 1: cold start populates persistent cache + startPageToken.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" && path == "/drive/v3/changes/startPageToken")
+                    return JsonOk(R"({"startPageToken":"tok_1"})");
+                std::string q = DecodedQuery(path);
+                if (q.find("name='CloudRedirect'") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+                if (q.find("name='123'") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+                if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                    return JsonOk(R"({"files":[
+                        {"id":"app_100","name":"100","mimeType":"application/vnd.google-apps.folder"},
+                        {"id":"app_200","name":"200","mimeType":"application/vnd.google-apps.folder"}
+                    ]})");
+                if (q.find("name='state.cloudredirect' and mimeType!='application/vnd.google-apps.folder'") != std::string::npos)
+                    return JsonOk(R"({"files":[
+                        {"id":"st_100","parents":["app_100"]},
+                        {"id":"st_200","parents":["app_200"]}
+                    ]})");
+                if (std::string(method) == "GET" && path == "/drive/v3/files/st_100?alt=media")
+                    return JsonOk("v1_100");
+                if (std::string(method) == "GET" && path == "/drive/v3/files/st_200?alt=media")
+                    return JsonOk("v1_200");
+                HttpResp r;
+                r.status = 404;
+                return r;
+            });
+        GoogleDriveProvider p1;
+        p1.SetBackoffUnitMsForTest(0);
+        p1.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p1.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p1.Download("123/100/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "v1_100");
+        CHECK(p1.Download("123/200/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "v1_200");
+        p1.Shutdown();
+    }
+
+    CHECK(std::filesystem::exists(cacheDir / "gdrive_id_cache.json", ec));
+
+    // Instance 2: warm restart with zero Drive changes.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" &&
+                    path.rfind("/drive/v3/changes?pageToken=tok_1", 0) == 0) {
+                    return JsonOk(R"({"changes":[],"newStartPageToken":"tok_1"})");
+                }
+                // Any files.list or ?alt=media call would be a regression.
+                HttpResp r;
+                r.status = 500;
+                return r;
+            });
+        auto* raw = tr.get();
+        GoogleDriveProvider p2;
+        p2.SetBackoffUnitMsForTest(0);
+        p2.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p2.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p2.Download("123/100/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "v1_100");
+        CHECK(p2.Download("123/200/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "v1_200");
+        CHECK(p2.CheckExists("123/999/state.cloudredirect") == ICloudProvider::ExistsStatus::Missing);
+
+        int filesListCount = raw->Count(IsFilesListQuery);
+        int mediaDownloadCount = raw->Count([](const RecordedReq& r) {
+            return r.method == "GET" && r.path.find("alt=media") != std::string::npos;
+        });
+        int changesCount = raw->Count([](const RecordedReq& r) {
+            return r.method == "GET" && r.path.rfind("/drive/v3/changes?", 0) == 0;
+        });
+        CHECK(filesListCount == 0);
+        CHECK(mediaDownloadCount == 0);
+        CHECK(changesCount == 1);
+
+        // Simulate UI "Reset Local CloudRedirect Cache" deleting storage dir while running.
+        std::filesystem::remove_all(cacheDir, ec);
+        p2.Shutdown();
+        CHECK(!std::filesystem::exists(cacheDir, ec));
+        CHECK(!std::filesystem::exists(cacheDir / "gdrive_id_cache.json", ec));
+    }
+
+    std::filesystem::remove_all(cacheDir, ec);
+}
+
+// 16. Changes API evicts modified state.cloudredirect cache entries and discovers
+//     new app folders/files without issuing files.list queries.
+void TestChangesApiEvictsModifiedStateAndDiscoversNewApp() {
+    auto cacheDir = std::filesystem::temp_directory_path() / "cr_test_gdrive_cache_16";
+    std::error_code ec;
+    std::filesystem::remove_all(cacheDir, ec);
+    std::filesystem::create_directories(cacheDir, ec);
+    std::string cacheDirStr = cacheDir.string();
+
+    // Seed cache with Instance 1.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" && path == "/drive/v3/changes/startPageToken")
+                    return JsonOk(R"({"startPageToken":"tok_1"})");
+                std::string q = DecodedQuery(path);
+                if (q.find("name='CloudRedirect'") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+                if (q.find("name='123'") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+                if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                    return JsonOk(R"({"files":[
+                        {"id":"app_100","name":"100","mimeType":"application/vnd.google-apps.folder"},
+                        {"id":"app_200","name":"200","mimeType":"application/vnd.google-apps.folder"}
+                    ]})");
+                if (q.find("name='state.cloudredirect' and mimeType!='application/vnd.google-apps.folder'") != std::string::npos)
+                    return JsonOk(R"({"files":[
+                        {"id":"st_100","parents":["app_100"]},
+                        {"id":"st_200","parents":["app_200"]}
+                    ]})");
+                if (std::string(method) == "GET" && path == "/drive/v3/files/st_100?alt=media")
+                    return JsonOk("v1_100");
+                if (std::string(method) == "GET" && path == "/drive/v3/files/st_200?alt=media")
+                    return JsonOk("v1_200");
+                HttpResp r;
+                r.status = 404;
+                return r;
+            });
+        GoogleDriveProvider p1;
+        p1.SetBackoffUnitMsForTest(0);
+        p1.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p1.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p1.Download("123/100/state.cloudredirect", data));
+        CHECK(p1.Download("123/200/state.cloudredirect", data));
+        p1.Shutdown();
+    }
+
+    // Instance 2: cross-PC update modifies st_100 and adds app 300 + st_300.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" &&
+                    path.rfind("/drive/v3/changes?pageToken=tok_1", 0) == 0) {
+                    return JsonOk(R"({
+                        "newStartPageToken":"tok_2",
+                        "changes":[
+                            {"fileId":"st_100","removed":false,"file":{"id":"st_100","name":"state.cloudredirect","mimeType":"application/json","parents":["app_100"],"trashed":false}},
+                            {"fileId":"app_300","removed":false,"file":{"id":"app_300","name":"300","mimeType":"application/vnd.google-apps.folder","parents":["acct_id"],"trashed":false}},
+                            {"fileId":"st_300","removed":false,"file":{"id":"st_300","name":"state.cloudredirect","mimeType":"application/json","parents":["app_300"],"trashed":false}}
+                        ]
+                    })");
+                }
+                if (std::string(method) == "GET" && path == "/drive/v3/files/st_100?alt=media")
+                    return JsonOk("v2_100");
+                if (std::string(method) == "GET" && path == "/drive/v3/files/st_300?alt=media")
+                    return JsonOk("v1_300");
+                HttpResp r;
+                r.status = 500;
+                return r;
+            });
+        auto* raw = tr.get();
+        GoogleDriveProvider p2;
+        p2.SetBackoffUnitMsForTest(0);
+        p2.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p2.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p2.Download("123/100/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "v2_100");
+        CHECK(p2.Download("123/200/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "v1_200");
+        CHECK(p2.Download("123/300/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "v1_300");
+
+        int filesListCount = raw->Count(IsFilesListQuery);
+        int st200Downloads = raw->Count([](const RecordedReq& r) {
+            return r.method == "GET" && r.path == "/drive/v3/files/st_200?alt=media";
+        });
+        CHECK(filesListCount == 0);
+        CHECK(st200Downloads == 0);
+        p2.Shutdown();
+    }
+
+    std::filesystem::remove_all(cacheDir, ec);
+}
+
+// 17. FindFileInFolderStatus omits orderBy= and selects newest modifiedTime locally.
+void TestFindFileSortsByModifiedTimeLocallyWithoutOrderBy() {
+    auto tr = std::make_unique<MockDriveTransport>(
+        [](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (q.find("'app_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[
+                    {"id":"dup_1","name":"state.cloudredirect","mimeType":"application/json"},
+                    {"id":"dup_2","name":"state.cloudredirect","mimeType":"application/json"}
+                ]})");
+            if (q.find("name='state.cloudredirect'") != std::string::npos &&
+                q.find("'app_id' in parents") != std::string::npos) {
+                return JsonOk(R"({"files":[
+                    {"id":"older_id","modifiedTime":"2026-01-01T00:00:00Z"},
+                    {"id":"newer_id","modifiedTime":"2026-01-02T00:00:00Z"}
+                ]})");
+            }
+            if (std::string(method) == "DELETE")
+                return JsonOk("{}");
+            if (std::string(method) == "GET" && path == "/drive/v3/files/newer_id?alt=media")
+                return JsonOk("newer-data");
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<uint8_t> data;
+    CHECK(p.Download("123/456/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "newer-data");
+
+    int orderByCount = raw->Count([](const RecordedReq& r) {
+        return r.path.find("orderBy=") != std::string::npos;
+    });
+    CHECK(orderByCount == 0);
+}
+
 } // namespace
 
 int main() {
@@ -771,6 +1016,9 @@ int main() {
     TestPrefetchAccountAppsCachesStateFilesInOneQuery();
     TestListedAppFolderNegativeCacheAvoidsRedundantQueries();
     TestPrefetchStateFilesNegativeCachesMissingApps();
+    TestPersistentCacheAndChangesApiAvoidStartupQueries();
+    TestChangesApiEvictsModifiedStateAndDiscoversNewApp();
+    TestFindFileSortsByModifiedTimeLocallyWithoutOrderBy();
 
     if (g_failures == 0) {
         std::printf("ALL google_drive_tests PASSED\n");

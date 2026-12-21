@@ -20,6 +20,11 @@ public:
 
     virtual void Shutdown() = 0;
 
+    // Optional local cache directory (e.g. "<Steam>/cloud_redirect/storage").
+    // Providers that persist metadata/ID caches store them here so resetting
+    // the local CloudRedirect cache wipes them automatically.
+    virtual void SetLocalCacheDir(const std::string& /*dir*/) {}
+
     virtual bool IsAuthenticated() const = 0;
 
     virtual bool Upload(const std::string& path,

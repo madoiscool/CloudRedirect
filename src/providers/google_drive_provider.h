@@ -14,6 +14,8 @@
 class GoogleDriveProvider : public CloudProviderBase {
 public:
     const char* Name() const override { return "Google Drive"; }
+    void Shutdown() override;
+    void SetLocalCacheDir(const std::string& dir) override;
 
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool UploadBatch(const std::vector<UploadItem>& items) override;
@@ -56,6 +58,15 @@ private:
     std::unordered_map<std::string, ListedFolderInfo> m_listedFolders;
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> m_prefetchedAccounts;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_prefetchedAppFolders;
+    std::string m_cacheDir;
+    std::string m_cachePath;
+    std::string m_changesToken;
+    std::chrono::steady_clock::time_point m_changesSyncedAt{};
+    bool m_changesSyncedOnce = false;
+    std::unordered_set<uint32_t> m_persistedPrefetchedAccounts;
+    std::unordered_map<std::string, std::string> m_metaContentCache;
+    bool m_cacheDirty = false;
+    std::chrono::steady_clock::time_point m_lastCacheSave{};
     std::recursive_mutex m_folderMtx;
     std::recursive_mutex m_folderCreateMtx;  // serializes find-or-create to prevent duplicate folders
     std::mutex m_prefetchMtx;                // serializes one-shot account/app prefetch (lock order: m_prefetchMtx -> m_folderMtx)
@@ -80,7 +91,13 @@ private:
                                       bool isFolder);
     bool IsKnownMissingFile(const std::string& parentId, const std::string& name);
     std::string GetCachedFileId(const std::string& name, const std::string& folderId);
+    void InvalidateFileByIdLocked(const std::string& fileId);
     void InvalidateFolderById(const std::string& folderId);
+    void LoadIdCache();
+    void SaveIdCache(bool force = false);
+    void EnsureChangesStartToken();
+    bool EnsureChangesSynced();
+    bool IsCacheableMetadata(const std::string& leafName, const uint8_t* data, size_t len) const;
     LookupStatus FindDriveFolderStatus(const std::string& name, const std::string& parentId,
                                        std::string* outId = nullptr);
     LookupStatus LookupRootFolder(std::string* outId = nullptr);
