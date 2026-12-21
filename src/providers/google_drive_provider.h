@@ -1,6 +1,7 @@
 #pragma once
 #include "cloud_provider_base.h"
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <optional>
 
@@ -75,6 +76,7 @@ private:
     LookupStatus LookupAppFolder(uint32_t accountId, uint32_t appId,
                                  std::string* outId = nullptr);
     bool PrefetchAccountApps(uint32_t accountId, const std::string& accountFolderId);
+    void PrefetchAccountStateFiles(const std::unordered_set<std::string>& appFolderIds);
     void PrefetchAppFolder(const std::string& appFolderId);
     std::string FindDriveFolder(const std::string& name, const std::string& parentId);
     std::string CreateDriveFolder(const std::string& name, const std::string& parentId);

@@ -582,6 +582,61 @@ void TestListCheckedUsesCachedSubfolder() {
     CHECK(blobsFolderLookups == 0);
 }
 
+// 12. PrefetchAccountApps batch-prefetches state.cloudredirect IDs in one global query
+//     so downloading state.cloudredirect for each app skips per-app ListFolder calls.
+void TestPrefetchAccountAppsCachesStateFilesInOneQuery() {
+    auto tr = std::make_unique<MockDriveTransport>(
+        [](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[
+                    {"id":"app_100","name":"100","mimeType":"application/vnd.google-apps.folder"},
+                    {"id":"app_200","name":"200","mimeType":"application/vnd.google-apps.folder"},
+                    {"id":"app_300","name":"300","mimeType":"application/vnd.google-apps.folder"}
+                ]})");
+            if (q.find("name='state.cloudredirect' and mimeType!='application/vnd.google-apps.folder'") != std::string::npos)
+                return JsonOk(R"({"files":[
+                    {"id":"st_100","parents":["app_100"]},
+                    {"id":"st_200","parents":["app_200"]},
+                    {"id":"st_300","parents":["app_300"]}
+                ]})");
+            if (std::string(method) == "GET" && path == "/drive/v3/files/st_100?alt=media")
+                return JsonOk("s100");
+            if (std::string(method) == "GET" && path == "/drive/v3/files/st_200?alt=media")
+                return JsonOk("s200");
+            if (std::string(method) == "GET" && path == "/drive/v3/files/st_300?alt=media")
+                return JsonOk("s300");
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<uint8_t> data;
+    CHECK(p.Download("123/100/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "s100");
+    CHECK(p.Download("123/200/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "s200");
+    CHECK(p.Download("123/300/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "s300");
+
+    int perAppListCount = raw->Count([](const RecordedReq& r) {
+        if (!IsFilesListQuery(r)) return false;
+        std::string q = DecodedQuery(r.path);
+        return q.find("'app_100' in parents") != std::string::npos ||
+               q.find("'app_200' in parents") != std::string::npos ||
+               q.find("'app_300' in parents") != std::string::npos;
+    });
+    CHECK(perAppListCount == 0);
+}
+
 } // namespace
 
 int main() {
@@ -596,6 +651,7 @@ int main() {
     TestSharedCooldownAndShutdownWakeup();
     TestDuplicateCleanupDeferredUnderRateLimit();
     TestListCheckedUsesCachedSubfolder();
+    TestPrefetchAccountAppsCachesStateFilesInOneQuery();
 
     if (g_failures == 0) {
         std::printf("ALL google_drive_tests PASSED\n");

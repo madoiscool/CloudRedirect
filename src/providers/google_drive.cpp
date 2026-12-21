@@ -283,20 +283,73 @@ bool GoogleDriveProvider::PrefetchAccountApps(uint32_t accountId,
         if (item.isFolder) ++folderCounts[item.name];
     }
 
+    std::unordered_set<std::string> appFolderIds;
     std::string prefix = "app_" + std::to_string(accountId) + "_";
-    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
-    for (const auto& item : items) {
-        if (!item.isFolder || folderCounts[item.name] != 1) continue;
-        uint32_t parsedAppId = 0;
-        auto r = std::from_chars(item.name.data(), item.name.data() + item.name.size(),
-                                 parsedAppId);
-        if (r.ec != std::errc{} || r.ptr != item.name.data() + item.name.size()) continue;
-        std::string appKey = prefix + item.name;
-        m_folders[appKey] = item.id;
-        m_missingFolders.erase(appKey);
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        for (const auto& item : items) {
+            if (!item.isFolder || folderCounts[item.name] != 1) continue;
+            uint32_t parsedAppId = 0;
+            auto r = std::from_chars(item.name.data(), item.name.data() + item.name.size(),
+                                     parsedAppId);
+            if (r.ec != std::errc{} || r.ptr != item.name.data() + item.name.size()) continue;
+            std::string appKey = prefix + item.name;
+            m_folders[appKey] = item.id;
+            m_missingFolders.erase(appKey);
+            appFolderIds.insert(item.id);
+        }
+        m_prefetchedAccounts[accountId] = std::chrono::steady_clock::now();
     }
-    m_prefetchedAccounts[accountId] = std::chrono::steady_clock::now();
+
+    // Batch-prefetch all state.cloudredirect file IDs for discovered app folders
+    // in one query so startup state fetches avoid per-app files.list calls.
+    PrefetchAccountStateFiles(appFolderIds);
     return true;
+}
+
+void GoogleDriveProvider::PrefetchAccountStateFiles(
+    const std::unordered_set<std::string>& appFolderIds) {
+    if (appFolderIds.empty()) return;
+
+    std::string q = "name='state.cloudredirect'"
+                    " and mimeType!='application/vnd.google-apps.folder'"
+                    " and trashed=false";
+    std::string baseUrl = "/drive/v3/files?q=" + UrlEncode(q) +
+                          "&fields=nextPageToken,files(id,parents)&pageSize=1000";
+    std::string pageToken;
+
+    std::unordered_map<std::string, std::string> stateByParent;
+    std::unordered_map<std::string, size_t> countByParent;
+
+    do {
+        std::string url = baseUrl;
+        if (!pageToken.empty()) url += "&pageToken=" + UrlEncode(pageToken);
+
+        auto r = ApiGet(url);
+        if (r.status != 200) return; // best-effort optimization
+
+        auto j = Json::Parse(r.body);
+        auto& files = j["files"];
+        for (size_t i = 0; i < files.size(); ++i) {
+            std::string fileId = files[i]["id"].str();
+            auto& parents = files[i]["parents"];
+            if (fileId.empty() || parents.size() == 0) continue;
+            for (size_t p = 0; p < parents.size(); ++p) {
+                std::string parentId = parents[p].str();
+                if (appFolderIds.count(parentId) == 0) continue;
+                ++countByParent[parentId];
+                stateByParent[parentId] = fileId;
+            }
+        }
+        pageToken = j["nextPageToken"].str();
+    } while (!pageToken.empty());
+
+    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+    for (const auto& [parentId, count] : countByParent) {
+        if (count != 1) continue; // leave duplicates uncached for FindFileInFolderStatus
+        auto key = BuildChildCacheKey(parentId, "state.cloudredirect");
+        if (!key.empty()) m_files[key] = stateByParent[parentId];
+    }
 }
 
 void GoogleDriveProvider::PrefetchAppFolder(const std::string& appFolderId) {
@@ -1183,13 +1236,29 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolvePath(uint32_t acco
     }
     if (appStatus != LookupStatus::Exists) return appStatus;
 
-    // One-shot listing of the app folder populates unique metadata file IDs
-    // (state.cloudredirect, cn.cloudredirect, etc.) and subfolder IDs (blobs).
-    PrefetchAppFolder(appFolder);
-
     size_t lastSlash = filename.rfind('/');
     std::string dirPart = (lastSlash != std::string::npos) ? filename.substr(0, lastSlash) : "";
     outLeafName = (lastSlash != std::string::npos) ? filename.substr(lastSlash + 1) : filename;
+
+    // Only list the app folder when the requested file or first subfolder is not
+    // already cached (e.g., already populated by PrefetchAccountStateFiles).
+    bool needAppPrefetch = false;
+    if (dirPart.empty()) {
+        needAppPrefetch = GetCachedFileId(outLeafName, appFolder).empty();
+    } else {
+        size_t firstSlash = dirPart.find('/');
+        std::string firstSeg = (firstSlash != std::string::npos)
+                                   ? dirPart.substr(0, firstSlash)
+                                   : dirPart;
+        if (!firstSeg.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+            needAppPrefetch = (m_folders.count(BuildChildCacheKey(appFolder, firstSeg)) == 0);
+        }
+    }
+    if (needAppPrefetch) {
+        PrefetchAppFolder(appFolder);
+    }
+
     if (dirPart.empty()) {
         outParentId = appFolder;
         return LookupStatus::Exists;

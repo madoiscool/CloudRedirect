@@ -30,7 +30,11 @@ namespace {
 
 // Staleness ceiling. Covers a download burst (serve runs right after the
 // GetChangelist that warmed the cache) while bounding cross-machine staleness.
-constexpr int64_t kServeCacheMaxAgeMs = 3000;
+constexpr int64_t kServeCacheMaxAgeMs = 15000;
+// Short burst-reuse window even when foreignSession is true (e.g., stale session
+// or g_ownClientId == 0 at startup) so parallel download RPCs reuse the state
+// just fetched by GetAppFileChangelist instead of re-downloading it 20+ times.
+constexpr int64_t kServeCacheForeignMaxAgeMs = 5000;
 
 struct ServeCacheEntry {
     uint64_t cn = 0;
@@ -45,6 +49,8 @@ struct ServeCacheEntry {
 std::mutex& g_serveCacheMtx = *new std::mutex();
 std::unordered_map<uint64_t, ServeCacheEntry>& g_serveCache =
     *new std::unordered_map<uint64_t, ServeCacheEntry>(); // key = (acct<<32)|app
+std::unordered_map<uint64_t, std::shared_future<StateFetchResult>>& g_serveInflight =
+    *new std::unordered_map<uint64_t, std::shared_future<StateFetchResult>>();
 
 // Own client id (NoteOwnClientId). Only foreign sessions disable the cache.
 std::atomic<uint64_t> g_ownClientId{0};
@@ -538,33 +544,52 @@ StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
     return { StateFetchStatus::Timeout, {} };
 }
 
-// Serve-path accessor: reuse a recent snapshot when provably safe, else live.
+// Serve-path accessor: reuse a recent snapshot when safe, and coalesce
+// concurrent live fetches for the same (account, app) so parallel download RPCs
+// share one network request instead of triggering a thundering herd.
 StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
+    const uint64_t key = ServeCacheKey(accountId, appId);
+    std::shared_future<StateFetchResult> sharedFut;
     {
         std::lock_guard<std::mutex> lk(g_serveCacheMtx);
-        auto it = g_serveCache.find(ServeCacheKey(accountId, appId));
+        auto it = g_serveCache.find(key);
         if (it != g_serveCache.end()) {
             const ServeCacheEntry& e = it->second;
             int64_t ageMs = NowMs() - e.fetchedAtMs;
-            // Reuse only when fresh and the snapshot had no foreign session;
-            // otherwise go live (under contention another machine may publish a
-            // newer state at any moment).
-            if (ageMs >= 0 && ageMs < kServeCacheMaxAgeMs && !e.foreignSession) {
+            int64_t maxAgeMs = e.foreignSession ? kServeCacheForeignMaxAgeMs : kServeCacheMaxAgeMs;
+            if (ageMs >= 0 && ageMs < maxAgeMs) {
                 LOG("[AppState] FetchCloudStateForServe app %u: cache hit (CN=%llu, age=%lldms)",
                     appId, (unsigned long long)e.cn, (long long)ageMs);
                 return e.result;
             }
         }
+        auto inflightIt = g_serveInflight.find(key);
+        if (inflightIt != g_serveInflight.end()) {
+            sharedFut = inflightIt->second;
+        } else {
+            auto prom = std::make_shared<std::promise<StateFetchResult>>();
+            sharedFut = prom->get_future().share();
+            g_serveInflight[key] = sharedFut;
+            std::thread([accountId, appId, key, prom]() {
+                StateFetchResult r{ StateFetchStatus::FetchFailed, {} };
+                try {
+                    r = FetchCloudState(accountId, appId);
+                } catch (...) {
+                    r = { StateFetchStatus::FetchFailed, {} };
+                }
+                {
+                    std::lock_guard<std::mutex> lk(g_serveCacheMtx);
+                    g_serveInflight.erase(key);
+                }
+                try { prom->set_value(std::move(r)); } catch (...) {}
+            }).detach();
+        }
     }
-    // Miss / stale / contention -> live fetch on bg thread (unbounded; BeginBatch needs fresh CN).
-    auto fetchFut = std::async(std::launch::async, [accountId, appId]() {
-        return FetchCloudState(accountId, appId);
-    });
-    CoopYield::PumpUntil([&fetchFut]() {
-        return fetchFut.wait_for(std::chrono::milliseconds(0)) ==
+    CoopYield::PumpUntil([&sharedFut]() {
+        return sharedFut.wait_for(std::chrono::milliseconds(0)) ==
                std::future_status::ready;
     });
-    return fetchFut.get();
+    return sharedFut.get();
 }
 
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
