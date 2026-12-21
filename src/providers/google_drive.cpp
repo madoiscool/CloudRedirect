@@ -79,10 +79,14 @@ void GoogleDriveProvider::Shutdown() {
     CloudProviderBase::Shutdown();
 }
 
+bool GoogleDriveProvider::IsCacheableMetadataName(const std::string& leafName) const {
+    return leafName == "state.cloudredirect" || leafName == "stats.json";
+}
+
 bool GoogleDriveProvider::IsCacheableMetadata(const std::string& leafName,
                                               const uint8_t* data, size_t len) const {
-    return leafName == "state.cloudredirect" && data != nullptr && len > 0 &&
-           len <= 256 * 1024 && std::memchr(data, '\0', len) == nullptr;
+    return IsCacheableMetadataName(leafName) && data != nullptr && len > 0 &&
+           len <= 1024 * 1024 && std::memchr(data, '\0', len) == nullptr;
 }
 
 void GoogleDriveProvider::LoadIdCache() {
@@ -2090,7 +2094,7 @@ bool GoogleDriveProvider::Download(const std::string& path,
         return false;
 
     auto cachedId = GetCachedFileId(leafName, parentId);
-    if (!cachedId.empty() && leafName == "state.cloudredirect" && !m_cachePath.empty()) {
+    if (!cachedId.empty() && IsCacheableMetadataName(leafName) && !m_cachePath.empty()) {
         bool changesFresh = EnsureChangesSynced();
         cachedId = GetCachedFileId(leafName, parentId);
         if (changesFresh && !cachedId.empty()) {

@@ -97,6 +97,7 @@ private:
     void SaveIdCache(bool force = false);
     void EnsureChangesStartToken();
     bool EnsureChangesSynced();
+    bool IsCacheableMetadataName(const std::string& leafName) const;
     bool IsCacheableMetadata(const std::string& leafName, const uint8_t* data, size_t len) const;
     LookupStatus FindDriveFolderStatus(const std::string& name, const std::string& parentId,
                                        std::string* outId = nullptr);

@@ -999,6 +999,109 @@ void TestFindFileSortsByModifiedTimeLocallyWithoutOrderBy() {
     CHECK(orderByCount == 0);
 }
 
+// 18. Persistent metadata cache + Changes API also caches and evicts stats.json.
+void TestChangesApiCachesAndEvictsStatsJson() {
+    auto cacheDir = std::filesystem::temp_directory_path() / "cr_test_gdrive_cache_18";
+    std::error_code ec;
+    std::filesystem::remove_all(cacheDir, ec);
+    std::filesystem::create_directories(cacheDir, ec);
+    std::string cacheDirStr = cacheDir.string();
+
+    // Instance 1: cold start downloads stats.json and persists cache + startPageToken.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" && path == "/drive/v3/changes/startPageToken")
+                    return JsonOk(R"({"startPageToken":"tok_1"})");
+                std::string q = DecodedQuery(path);
+                if (q.find("name='CloudRedirect'") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+                if (q.find("name='123'") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+                if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"app_0","name":"0","mimeType":"application/vnd.google-apps.folder"}]})");
+                if (q.find("'app_0' in parents and trashed=false") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"stats_id","name":"stats.json","mimeType":"application/json","size":"8"}]})");
+                if (std::string(method) == "GET" && path == "/drive/v3/files/stats_id?alt=media")
+                    return JsonOk("stats_v1");
+                HttpResp r;
+                r.status = 404;
+                return r;
+            });
+        GoogleDriveProvider p1;
+        p1.SetBackoffUnitMsForTest(0);
+        p1.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p1.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p1.Download("123/0/stats.json", data));
+        CHECK(std::string(data.begin(), data.end()) == "stats_v1");
+        p1.Shutdown();
+    }
+
+    // Instance 2: warm restart with no changes serves stats.json from cache.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" &&
+                    path.rfind("/drive/v3/changes?pageToken=tok_1", 0) == 0) {
+                    return JsonOk(R"({"changes":[],"newStartPageToken":"tok_1"})");
+                }
+                HttpResp r;
+                r.status = 500;
+                return r;
+            });
+        auto* raw = tr.get();
+        GoogleDriveProvider p2;
+        p2.SetBackoffUnitMsForTest(0);
+        p2.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p2.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p2.Download("123/0/stats.json", data));
+        CHECK(std::string(data.begin(), data.end()) == "stats_v1");
+        CHECK(raw->Count(IsFilesListQuery) == 0);
+        CHECK(raw->Count([](const RecordedReq& r) {
+            return r.method == "GET" && r.path.find("alt=media") != std::string::npos;
+        }) == 0);
+        p2.Shutdown();
+    }
+
+    // Instance 3: Changes API reports stats_id modified -> re-downloads stats_v2.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" &&
+                    path.rfind("/drive/v3/changes?pageToken=tok_1", 0) == 0) {
+                    return JsonOk(R"({
+                        "newStartPageToken":"tok_2",
+                        "changes":[
+                            {"fileId":"stats_id","removed":false,"file":{"id":"stats_id","name":"stats.json","mimeType":"application/json","parents":["app_0"],"trashed":false}}
+                        ]
+                    })");
+                }
+                if (std::string(method) == "GET" && path == "/drive/v3/files/stats_id?alt=media")
+                    return JsonOk("stats_v2");
+                HttpResp r;
+                r.status = 500;
+                return r;
+            });
+        auto* raw = tr.get();
+        GoogleDriveProvider p3;
+        p3.SetBackoffUnitMsForTest(0);
+        p3.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p3.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p3.Download("123/0/stats.json", data));
+        CHECK(std::string(data.begin(), data.end()) == "stats_v2");
+        CHECK(raw->Count(IsFilesListQuery) == 0);
+        p3.Shutdown();
+    }
+
+    std::filesystem::remove_all(cacheDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1019,6 +1122,7 @@ int main() {
     TestPersistentCacheAndChangesApiAvoidStartupQueries();
     TestChangesApiEvictsModifiedStateAndDiscoversNewApp();
     TestFindFileSortsByModifiedTimeLocallyWithoutOrderBy();
+    TestChangesApiCachesAndEvictsStatsJson();
 
     if (g_failures == 0) {
         std::printf("ALL google_drive_tests PASSED\n");
