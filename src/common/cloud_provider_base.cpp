@@ -20,6 +20,25 @@ uint64_t SteadyNowMs() {
     return (uint64_t)duration_cast<milliseconds>(
         steady_clock::now().time_since_epoch()).count();
 }
+
+std::string SanitizeBodySnippet(const std::string& body, size_t maxLen = 200) {
+    std::string out;
+    out.reserve((std::min)(body.size(), maxLen));
+    bool prevSpace = false;
+    for (char c : body) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!out.empty() && !prevSpace) {
+                out.push_back(' ');
+                prevSpace = true;
+            }
+        } else {
+            out.push_back(c);
+            prevSpace = false;
+        }
+        if (out.size() >= maxLen) break;
+    }
+    return out;
+}
 } // namespace
 
 // HTTP 429/403 hit counter for batch throughput telemetry.
@@ -396,9 +415,15 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         }
         if (rateLimited)
             RecordRateLimit(lastResp);
-        LOG("%s %s (%s attempt %d, HTTP %d), retrying",
-            LogTag(), rateLimited ? "Rate limited" : "Timeout",
-            method, attempt + 1, lastResp.status);
+        if (rateLimited && attempt == 0 && !lastResp.body.empty()) {
+            LOG("%s Rate limited (%s attempt 1, HTTP %d): %s",
+                LogTag(), method, lastResp.status,
+                SanitizeBodySnippet(lastResp.body).c_str());
+        } else {
+            LOG("%s %s (%s attempt %d, HTTP %d), retrying",
+                LogTag(), rateLimited ? "Rate limited" : "Timeout",
+                method, attempt + 1, lastResp.status);
+        }
     }
     LOG("%s Retries exhausted for %s %s (HTTP %d)", LogTag(), method, path.c_str(), lastResp.status);
     return lastResp;

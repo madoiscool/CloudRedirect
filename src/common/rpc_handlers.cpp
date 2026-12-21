@@ -141,6 +141,7 @@ static std::mutex g_fullManifestSentMutex;
 // Per-(account, app) cached CN and buildId for the fast repeat-call path.
 static std::unordered_map<uint64_t, uint64_t> g_cachedCloudCN;
 static std::unordered_map<uint64_t, uint64_t> g_cachedAppBuildIdHwm;
+static std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> g_cachedCloudCNVerifiedAt;
 
 static uint64_t GetCachedCloudCN(uint32_t accountId, uint32_t appId) {
     auto it = g_cachedCloudCN.find(MakeAppAccountKey(accountId, appId));
@@ -575,6 +576,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     {
         const uint64_t cacheKey = MakeAppAccountKey(accountId, appId);
         bool repeatCall = false;
+        bool cnFresh = false;
         uint64_t cachedCN = 0;
         uint64_t cachedBuildId = 0;
         {
@@ -583,11 +585,16 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 repeatCall = true;
                 cachedCN = GetCachedCloudCN(accountId, appId);
                 cachedBuildId = GetCachedAppBuildIdHwm(accountId, appId);
+                auto vit = g_cachedCloudCNVerifiedAt.find(cacheKey);
+                if (vit != g_cachedCloudCNVerifiedAt.end() &&
+                    std::chrono::steady_clock::now() - vit->second < std::chrono::seconds(10)) {
+                    cnFresh = true;
+                }
             }
         }
         if (repeatCall) {
-            // CN probe; on change, invalidate cache and fall through to full fetch.
-            bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0;
+            // CN probe; skip if verified within the last 10s (avoids back-to-back probes).
+            bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0 && !cnFresh;
             uint64_t remoteCN = probeNeeded
                 ? CloudStorage::FetchCloudCN(accountId, appId) : cachedCN;
             if (probeNeeded && remoteCN == 0) {
@@ -598,6 +605,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 g_fullManifestSentApps.erase(cacheKey);
                 g_cachedCloudCN.erase(cacheKey);
                 g_cachedAppBuildIdHwm.erase(cacheKey);
+                g_cachedCloudCNVerifiedAt.erase(cacheKey);
                 // Fall through to full fetch below
             } else if (remoteCN != cachedCN) {
                 LOG("[NS-CL] GetAppFileChangelist app=%u: remote CN=%llu differs from cached CN=%llu, invalidating cache",
@@ -606,8 +614,13 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 g_fullManifestSentApps.erase(cacheKey);
                 g_cachedCloudCN.erase(cacheKey);
                 g_cachedAppBuildIdHwm.erase(cacheKey);
+                g_cachedCloudCNVerifiedAt.erase(cacheKey);
                 // Fall through to full fetch below
             } else {
+                if (probeNeeded) {
+                    std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+                    g_cachedCloudCNVerifiedAt[cacheKey] = std::chrono::steady_clock::now();
+                }
                 LOG("[NS-CL] GetAppFileChangelist app=%u: repeat call, CN unchanged (%llu), returning cached empty delta",
                     appId, cachedCN);
                 PB::Writer body;
@@ -820,6 +833,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                     g_fullManifestSentApps.insert(cacheKey);
                     g_cachedCloudCN[cacheKey] = cloudCN;
                     g_cachedAppBuildIdHwm[cacheKey] = appBuildIdHwm;
+                    g_cachedCloudCNVerifiedAt[cacheKey] = std::chrono::steady_clock::now();
                 }
                 LOG("[NS-CL] GetAppFileChangelist app=%u: returning full manifest (%zu files) at CN=%llu (clientCN=%llu)",
                     appId, files.size(), cloudCN, clientChangeNumber);
@@ -852,6 +866,9 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             g_fullManifestSentApps.insert(cacheKey);
             g_cachedCloudCN[cacheKey] = serverChangeNumber;
             g_cachedAppBuildIdHwm[cacheKey] = appBuildIdHwm;
+            if (haveCloudManifest) {
+                g_cachedCloudCNVerifiedAt[cacheKey] = std::chrono::steady_clock::now();
+            }
         }
     }
 

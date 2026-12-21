@@ -536,6 +536,52 @@ void TestDuplicateCleanupDeferredUnderRateLimit() {
     CHECK(patchCount == 0);
 }
 
+// 11. ListChecked reuses cached subfolder IDs populated by PrefetchAppFolder (0 name='blobs' queries).
+void TestListCheckedUsesCachedSubfolder() {
+    auto tr = std::make_unique<MockDriveTransport>(
+        [](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (q.find("'app_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[
+                    {"id":"blobs_id","name":"blobs","mimeType":"application/vnd.google-apps.folder"},
+                    {"id":"state_id","name":"state.cloudredirect","mimeType":"application/octet-stream","size":"5"}
+                ]})");
+            if (q.find("'blobs_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"b1","name":"save.dat","mimeType":"application/octet-stream","size":"4"}]})");
+            if (std::string(method) == "GET" && path == "/drive/v3/files/state_id?alt=media")
+                return JsonOk("hello");
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<uint8_t> data;
+    CHECK(p.Download("123/456/state.cloudredirect", data));
+
+    raw->ClearRequests();
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    CHECK(p.ListChecked("123/456/blobs/", files, &complete));
+    CHECK(complete);
+    CHECK(files.size() == 1);
+
+    int blobsFolderLookups = raw->Count([](const RecordedReq& r) {
+        return IsFilesListQuery(r) &&
+               DecodedQuery(r.path).find("name='blobs'") != std::string::npos;
+    });
+    CHECK(blobsFolderLookups == 0);
+}
+
 } // namespace
 
 int main() {
@@ -549,6 +595,7 @@ int main() {
     TestIsRateLimitedMatchesDriveQuotas();
     TestSharedCooldownAndShutdownWakeup();
     TestDuplicateCleanupDeferredUnderRateLimit();
+    TestListCheckedUsesCachedSubfolder();
 
     if (g_failures == 0) {
         std::printf("ALL google_drive_tests PASSED\n");

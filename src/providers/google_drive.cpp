@@ -1625,21 +1625,16 @@ bool GoogleDriveProvider::ListChecked(const std::string& prefix, std::vector<Fil
         m_folders["app_" + std::to_string(accountId) + "_" + std::to_string(appId)] = appFolder;
     }
 
-    // Resolve any sub-prefix (e.g. "blobs/") to its subfolder.
+    // Resolve any sub-prefix (e.g. "blobs/") via ResolveSubfolders to reuse cached folder IDs.
     std::string listRoot = appFolder;
     std::string pathPrefix;
     if (!relPrefix.empty()) {
         std::string dir = relPrefix;
         if (!dir.empty() && dir.back() == '/') dir.pop_back();
-        std::stringstream ss(dir);
-        std::string part;
-        while (std::getline(ss, part, '/')) {
-            if (part.empty()) continue;
-            std::string nextId;
-            auto status = FindDriveFolderStatus(part, listRoot, &nextId);
+        if (!dir.empty()) {
+            auto status = ResolveSubfolders(appFolder, dir, &listRoot, /*create=*/false);
             if (status == LookupStatus::Error) return false;
             if (status == LookupStatus::Missing) return returnComplete();
-            listRoot = std::move(nextId);
         }
         pathPrefix = relPrefix;
         if (!pathPrefix.empty() && pathPrefix.back() != '/') pathPrefix += '/';
