@@ -44,9 +44,16 @@ protected:
 
 private:
     // Google Drive folder/file ID cache
+    struct ListedFolderInfo {
+        std::chrono::steady_clock::time_point listedAt;
+        std::unordered_set<std::string> duplicateFiles;
+        std::unordered_set<std::string> duplicateFolders;
+    };
     std::unordered_map<std::string, std::string> m_folders;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL
     std::unordered_map<std::string, std::string> m_files;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFiles; // negative cache with TTL
+    std::unordered_map<std::string, ListedFolderInfo> m_listedFolders;
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> m_prefetchedAccounts;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_prefetchedAppFolders;
     std::recursive_mutex m_folderMtx;
@@ -67,6 +74,11 @@ private:
     void InvalidateFolderChild(const std::string& parentId, const std::string& name);
     void InvalidateFileChild(const std::string& parentId, const std::string& name);
     void InvalidateFilesInFolder(const std::string& folderId);
+    void InvalidateFolderListing(const std::string& folderId);
+    void RecordMissingFileChild(const std::string& parentId, const std::string& name);
+    bool IsKnownMissingInListedFolder(const std::string& folderId, const std::string& name,
+                                      bool isFolder);
+    bool IsKnownMissingFile(const std::string& parentId, const std::string& name);
     std::string GetCachedFileId(const std::string& name, const std::string& folderId);
     void InvalidateFolderById(const std::string& folderId);
     LookupStatus FindDriveFolderStatus(const std::string& name, const std::string& parentId,

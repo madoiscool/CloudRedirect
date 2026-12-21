@@ -570,6 +570,13 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     if (CloudStorage::IsCloudActive())
         CloudStorage::WaitForPendingPublish(accountId, appId);
 
+    // Bounded: timeout falls through to local-manifest fallback (background fetch
+    // warms cache). Stay under the 15s BMainLoop watchdog.
+    static constexpr int kChangelistFetchDeadlineMs = 12000;
+    static constexpr auto kCnVerifyFreshness = std::chrono::seconds(30);
+    CloudStorage::StateFetchResult preFetchedState;
+    bool havePreFetchedState = false;
+
     // Fast path: if full manifest already sent this session and cloud CN unchanged,
     // return empty delta. Serving 0 files is the only way to prevent per-file
     // reconciliation (IDA-verified: sub_138534B80 CN check is logging-only).
@@ -582,45 +589,81 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         {
             std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
             if (g_fullManifestSentApps.count(cacheKey) > 0) {
-                repeatCall = true;
                 cachedCN = GetCachedCloudCN(accountId, appId);
                 cachedBuildId = GetCachedAppBuildIdHwm(accountId, appId);
-                auto vit = g_cachedCloudCNVerifiedAt.find(cacheKey);
-                if (vit != g_cachedCloudCNVerifiedAt.end() &&
-                    std::chrono::steady_clock::now() - vit->second < std::chrono::seconds(10)) {
-                    cnFresh = true;
+                if (clientChangeNumber > cachedCN) {
+                    g_fullManifestSentApps.erase(cacheKey);
+                    g_cachedCloudCN.erase(cacheKey);
+                    g_cachedAppBuildIdHwm.erase(cacheKey);
+                    g_cachedCloudCNVerifiedAt.erase(cacheKey);
+                } else {
+                    repeatCall = true;
+                    auto vit = g_cachedCloudCNVerifiedAt.find(cacheKey);
+                    if (vit != g_cachedCloudCNVerifiedAt.end() &&
+                        std::chrono::steady_clock::now() - vit->second < kCnVerifyFreshness) {
+                        cnFresh = true;
+                    }
                 }
             }
         }
         if (repeatCall) {
-            // CN probe; skip if verified within the last 10s (avoids back-to-back probes).
+            // CN probe; skip if verified within kCnVerifyFreshness (avoids back-to-back probes).
             bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0 && !cnFresh;
-            uint64_t remoteCN = probeNeeded
-                ? CloudStorage::FetchCloudCN(accountId, appId) : cachedCN;
-            if (probeNeeded && remoteCN == 0) {
-                // Probe failed; invalidate cache and fall through to full fetch.
-                LOG("[NS-CL] GetAppFileChangelist app=%u: CN probe failed, invalidating cache",
-                    appId);
-                std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
-                g_fullManifestSentApps.erase(cacheKey);
-                g_cachedCloudCN.erase(cacheKey);
-                g_cachedAppBuildIdHwm.erase(cacheKey);
-                g_cachedCloudCNVerifiedAt.erase(cacheKey);
-                // Fall through to full fetch below
-            } else if (remoteCN != cachedCN) {
-                LOG("[NS-CL] GetAppFileChangelist app=%u: remote CN=%llu differs from cached CN=%llu, invalidating cache",
-                    appId, remoteCN, cachedCN);
-                std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
-                g_fullManifestSentApps.erase(cacheKey);
-                g_cachedCloudCN.erase(cacheKey);
-                g_cachedAppBuildIdHwm.erase(cacheKey);
-                g_cachedCloudCNVerifiedAt.erase(cacheKey);
-                // Fall through to full fetch below
-            } else {
-                if (probeNeeded) {
-                    std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
-                    g_cachedCloudCNVerifiedAt[cacheKey] = std::chrono::steady_clock::now();
+            if (probeNeeded) {
+                auto probe = CloudStorage::FetchCloudStateBounded(
+                    accountId, appId, kChangelistFetchDeadlineMs);
+                if (probe.status == CloudStorage::StateFetchStatus::Ok &&
+                    probe.state.cn == cachedCN) {
+                    {
+                        std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+                        g_cachedCloudCNVerifiedAt[cacheKey] = std::chrono::steady_clock::now();
+                        g_cachedAppBuildIdHwm[cacheKey] = probe.state.appBuildId;
+                    }
+                    cachedBuildId = probe.state.appBuildId;
+                    LOG("[NS-CL] GetAppFileChangelist app=%u: repeat call, CN unchanged (%llu), returning cached empty delta",
+                        appId, cachedCN);
+                    PB::Writer body;
+                    body.WriteVarint(1, cachedCN);
+                    body.WriteVarint(3, 1); // is_only_delta = 1
+                    body.WriteString(5, GetMachineName());
+                    body.WriteVarint(6, cachedBuildId);
+                    return body;
+                } else if (probe.status == CloudStorage::StateFetchStatus::Ok &&
+                           probe.state.cn != cachedCN) {
+                    LOG("[NS-CL] GetAppFileChangelist app=%u: remote CN=%llu differs from cached CN=%llu, invalidating cache",
+                        appId, probe.state.cn, cachedCN);
+                    {
+                        std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+                        g_fullManifestSentApps.erase(cacheKey);
+                        g_cachedCloudCN.erase(cacheKey);
+                        g_cachedAppBuildIdHwm.erase(cacheKey);
+                        g_cachedCloudCNVerifiedAt.erase(cacheKey);
+                    }
+                    preFetchedState = std::move(probe);
+                    havePreFetchedState = true;
+                } else if (probe.status == CloudStorage::StateFetchStatus::NotFound) {
+                    LOG("[NS-CL] GetAppFileChangelist app=%u: remote state not found, invalidating cache",
+                        appId);
+                    {
+                        std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+                        g_fullManifestSentApps.erase(cacheKey);
+                        g_cachedCloudCN.erase(cacheKey);
+                        g_cachedAppBuildIdHwm.erase(cacheKey);
+                        g_cachedCloudCNVerifiedAt.erase(cacheKey);
+                    }
+                    preFetchedState = std::move(probe);
+                    havePreFetchedState = true;
+                } else {
+                    LOG("[NS-CL] GetAppFileChangelist app=%u: CN probe inconclusive (status=%d), keeping cached empty delta at CN=%llu",
+                        appId, static_cast<int>(probe.status), cachedCN);
+                    PB::Writer body;
+                    body.WriteVarint(1, cachedCN);
+                    body.WriteVarint(3, 1); // is_only_delta = 1
+                    body.WriteString(5, GetMachineName());
+                    body.WriteVarint(6, cachedBuildId);
+                    return body;
                 }
+            } else {
                 LOG("[NS-CL] GetAppFileChangelist app=%u: repeat call, CN unchanged (%llu), returning cached empty delta",
                     appId, cachedCN);
                 PB::Writer body;
@@ -648,11 +691,10 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
 
     if (CloudStorage::IsCloudActive()) {
         SetRpcCrashContext("GetChangelist:fetch-cloud", "Cloud.GetAppFileChangelist#1", appId);
-        // Bounded: timeout falls through to local-manifest fallback (background fetch
-        // warms cache). Stay under the 15s BMainLoop watchdog.
-        static constexpr int kChangelistFetchDeadlineMs = 12000;
-        auto stateResult = CloudStorage::FetchCloudStateBounded(
-            accountId, appId, kChangelistFetchDeadlineMs);
+        auto stateResult = havePreFetchedState
+            ? std::move(preFetchedState)
+            : CloudStorage::FetchCloudStateBounded(
+                  accountId, appId, kChangelistFetchDeadlineMs);
         if (stateResult.status == CloudStorage::StateFetchStatus::Ok) {
             auto& state = stateResult.state;
             cloudCN = state.cn;
@@ -730,19 +772,25 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         PendingOpsJournal::HasInterruptedUpload(accountId, appId);
 
     if (inconclusiveFetch) {
-        // Cloud state unknown: serve local files as a pure delta (is_only_delta=1)
-        // so Steam never reconcile-deletes or treats it as cloud-empty. Don't rewind CN.
+        // Cloud state unknown: never signal cloud-empty or trigger downloads for
+        // already-synced apps (clientCN > 0). Don't rewind CN.
         SetRpcCrashContext("GetChangelist:inconclusive-fetch", "Cloud.GetAppFileChangelist#1", appId);
-        files = LocalStorage::GetFileList(accountId, appId);
         serverChangeNumber = clientChangeNumber > cloudCN ? clientChangeNumber : cloudCN;
         responseIsDelta = true;
-        files.erase(std::remove_if(files.begin(), files.end(),
-            [](const LocalStorage::FileEntry& fe) {
-                return IsReservedBlobFilename(fe.filename);
-            }), files.end());
-        LOG("[NS-CL] GetAppFileChangelist app=%u: INCONCLUSIVE cloud fetch -- serving %zu "
-            "local files as delta at CN=%llu (clientCN=%llu); will NOT signal cloud-empty",
-            appId, files.size(), serverChangeNumber, clientChangeNumber);
+        if (clientChangeNumber > 0) {
+            LOG("[NS-CL] GetAppFileChangelist app=%u: INCONCLUSIVE cloud fetch -- returning "
+                "empty delta at CN=%llu (clientCN=%llu) to avoid spurious downloads",
+                appId, serverChangeNumber, clientChangeNumber);
+        } else {
+            files = LocalStorage::GetFileList(accountId, appId);
+            files.erase(std::remove_if(files.begin(), files.end(),
+                [](const LocalStorage::FileEntry& fe) {
+                    return IsReservedBlobFilename(fe.filename);
+                }), files.end());
+            LOG("[NS-CL] GetAppFileChangelist app=%u: INCONCLUSIVE cloud fetch -- serving %zu "
+                "local files as delta at CN=%llu (clientCN=%llu); will NOT signal cloud-empty",
+                appId, files.size(), serverChangeNumber, clientChangeNumber);
+        }
     } else if (haveCloudManifest && cloudManifest.empty() && cloudCN == 0) {
         // New app at CN=0 -- return empty authoritative inventory
         serverChangeNumber = cloudCN;
@@ -751,10 +799,17 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             appId, cloudCN);
     } else if (haveCloudManifest && cloudManifest.empty() && cloudCN > 0) {
         serverChangeNumber = cloudCN;
-        responseIsDelta = false;
-        LOG("[NS-CL] GetAppFileChangelist app=%u: cloud manifest is empty at CN=%llu, "
-            "returning empty authoritative (native advances local CN to match)",
-            appId, cloudCN);
+        if (clientChangeNumber == cloudCN) {
+            responseIsDelta = true;
+            LOG("[NS-CL] GetAppFileChangelist app=%u: cloud manifest is empty at CN=%llu "
+                "(matches clientCN), returning empty delta",
+                appId, cloudCN);
+        } else {
+            responseIsDelta = false;
+            LOG("[NS-CL] GetAppFileChangelist app=%u: cloud manifest is empty at CN=%llu, "
+                "returning empty authoritative (native advances local CN to match)",
+                appId, cloudCN);
+        }
     } else if (haveCloudManifest && !cloudManifest.empty() && interruptedUpload &&
                cloudCN <= guardLocalCN && clientChangeNumber >= cloudCN) {
         SetRpcCrashContext("GetChangelist:interrupted-upload", "Cloud.GetAppFileChangelist#1", appId);
@@ -807,6 +862,21 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 LOG("[NS-CL] GetAppFileChangelist app=%u: clientCN=%llu > cloudCN=%llu "
                     "(failed batch), returning empty delta to protect local saves",
                     appId, clientChangeNumber, cloudCN);
+            } else if (clientChangeNumber > 0 && clientChangeNumber == cloudCN) {
+                // Steam-native up-to-date path: matching non-zero CN means client
+                // already has this changelist. Returning empty delta avoids forcing
+                // Steam to reconcile and re-download every file on startup.
+                responseIsDelta = true;
+                {
+                    std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+                    g_fullManifestSentApps.insert(cacheKey);
+                    g_cachedCloudCN[cacheKey] = cloudCN;
+                    g_cachedAppBuildIdHwm[cacheKey] = appBuildIdHwm;
+                    g_cachedCloudCNVerifiedAt[cacheKey] = std::chrono::steady_clock::now();
+                }
+                LOG("[NS-CL] GetAppFileChangelist app=%u: clientCN=%llu matches cloudCN=%llu, "
+                    "returning empty delta (Steam-native up-to-date)",
+                    appId, clientChangeNumber, cloudCN);
             } else if (alreadySentFull) {
                 // Subsequent call: empty delta (avoids stale SHA/timestamp conflicts).
                 responseIsDelta = true;
@@ -858,17 +928,16 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         appId, clientChangeNumber, serverChangeNumber, files.size());
 
     // Cache result so repeat calls (CM reconnects) skip cloud I/O entirely.
-    // Don't cache placeholder responses (CN==0, empty files).
-    if (serverChangeNumber > 0 || !files.empty()) {
+    // Don't cache inconclusive fetches or placeholder responses (CN==0, empty files).
+    if (!inconclusiveFetch && haveCloudManifest &&
+        (serverChangeNumber > 0 || !files.empty())) {
         const uint64_t cacheKey = MakeAppAccountKey(accountId, appId);
         std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
         if (g_fullManifestSentApps.count(cacheKey) == 0) {
             g_fullManifestSentApps.insert(cacheKey);
             g_cachedCloudCN[cacheKey] = serverChangeNumber;
             g_cachedAppBuildIdHwm[cacheKey] = appBuildIdHwm;
-            if (haveCloudManifest) {
-                g_cachedCloudCNVerifiedAt[cacheKey] = std::chrono::steady_clock::now();
-            }
+            g_cachedCloudCNVerifiedAt[cacheKey] = std::chrono::steady_clock::now();
         }
     }
 
@@ -877,6 +946,14 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     std::vector<std::string> prefixList;
     std::string machineName = GetMachineName();
 
+    struct PreparedFile {
+        std::string leaf;
+        uint32_t prefixIdx;
+        const LocalStorage::FileEntry* entry;
+    };
+    std::vector<PreparedFile> prepared;
+
+    if (!files.empty()) {
     std::unordered_set<std::string> rootTokens;
     bool appHasUfsRules = true; // assume yes until proven otherwise
     {
@@ -970,14 +1047,6 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             defaultToken = sorted.front();
         }
     }
-
-
-    struct PreparedFile {
-        std::string leaf;
-        uint32_t prefixIdx;
-        const LocalStorage::FileEntry* entry;
-    };
-    std::vector<PreparedFile> prepared;
 
     std::vector<RemotecacheCandidate> remotecacheCandidates;
     remotecacheCandidates.reserve(files.size());
@@ -1144,6 +1213,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         remotecacheCandidates.push_back(
             { fe.filename, primaryToken, fe.sha, fe.timestamp, fe.rawSize });
     }
+    } // if (!files.empty())
 
     // Don't pre-seed remotecache.vdf; let Steam manage it via GetChangelist diffs.
     // Pre-seeding caused conflicts (Steam interpreted it as "local changed").
@@ -2031,6 +2101,14 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         LocalStorage::SetChangeNumber(accountId, appId, publishCN);
         CloudStorage::SaveManifestLocal(accountId, appId, localManifest);
         CloudStorage::SaveManifestSnapshot(accountId, appId, publishCN);
+        {
+            const uint64_t cacheKey = MakeAppAccountKey(accountId, appId);
+            std::lock_guard<std::mutex> cacheLock(g_fullManifestSentMutex);
+            g_fullManifestSentApps.erase(cacheKey);
+            g_cachedCloudCN.erase(cacheKey);
+            g_cachedAppBuildIdHwm.erase(cacheKey);
+            g_cachedCloudCNVerifiedAt.erase(cacheKey);
+        }
         LOG("[NS] CompleteBatch app=%u: local CN advanced to %llu + manifest saved",
             appId, (unsigned long long)publishCN);
     }

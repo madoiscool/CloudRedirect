@@ -190,10 +190,14 @@ HttpResp BaseHierarchyHandler(const std::string& path, bool* handled) {
 void TestErrorNotTreatedAsMissingOnRead() {
     MockDriveTransport* raw = nullptr;
     auto handler = [](const char*, const std::string& path, const std::string&) {
+        std::string q = DecodedQuery(path);
+        if (q.find("'app_id' in parents and trashed=false") != std::string::npos) {
+            return JsonOk(R"({"files":[{"id":"blobs_id","name":"blobs","mimeType":"application/vnd.google-apps.folder"}]})");
+        }
         bool handled = false;
         auto base = BaseHierarchyHandler(path, &handled);
         if (handled) return base;
-        // Subfolder lookup fails with HTTP 403 rate limit.
+        // File lookup inside blobs folder fails with HTTP 403 rate limit.
         return Json403RateLimit();
     };
     auto tr = std::make_unique<MockDriveTransport>(handler);
@@ -637,6 +641,119 @@ void TestPrefetchAccountAppsCachesStateFilesInOneQuery() {
     CHECK(perAppListCount == 0);
 }
 
+// 13. Listed app folder negative-caches absent metadata files and subfolders so
+//     Download/CheckExists skip redundant Drive queries until an upload clears it.
+void TestListedAppFolderNegativeCacheAvoidsRedundantQueries() {
+    std::atomic<bool> stateUploaded{false};
+    auto tr = std::make_unique<MockDriveTransport>(
+        [&](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (q.find("'app_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"blobs_id","name":"blobs","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (q.find("name='state.cloudredirect'") != std::string::npos &&
+                q.find("'app_id' in parents") != std::string::npos) {
+                if (stateUploaded.load())
+                    return JsonOk(R"({"files":[{"id":"st_new","createdTime":"2026-01-01T00:00:00Z"}]})");
+                return JsonOk(R"({"files":[]})");
+            }
+            if (std::string(method) == "POST" && path.rfind("/upload/drive/v3/files?", 0) == 0) {
+                stateUploaded.store(true);
+                return JsonOk(R"({"id":"st_new"})");
+            }
+            if (std::string(method) == "GET" && path == "/drive/v3/files/st_new?alt=media")
+                return JsonOk("created");
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<uint8_t> data;
+    for (const char* name : {"state.cloudredirect", "manifest.cloudredirect",
+                             "manifest.dat", "cn.cloudredirect"}) {
+        std::string fullPath = std::string("123/456/") + name;
+        CHECK(!p.Download(fullPath, data));
+        CHECK(p.CheckExists(fullPath) == ICloudProvider::ExistsStatus::Missing);
+    }
+    CHECK(p.CheckExists("123/456/nonexistent/file.dat") == ICloudProvider::ExistsStatus::Missing);
+
+    int appListCount = raw->Count([](const RecordedReq& r) {
+        return IsFilesListQuery(r) &&
+               DecodedQuery(r.path).find("'app_id' in parents and trashed=false") != std::string::npos;
+    });
+    int perFileLookups = raw->Count([](const RecordedReq& r) {
+        if (!IsFilesListQuery(r)) return false;
+        std::string q = DecodedQuery(r.path);
+        return q.find("name='state.cloudredirect'") != std::string::npos ||
+               q.find("name='manifest.cloudredirect'") != std::string::npos ||
+               q.find("name='manifest.dat'") != std::string::npos ||
+               q.find("name='cn.cloudredirect'") != std::string::npos ||
+               q.find("name='nonexistent'") != std::string::npos;
+    });
+    CHECK(appListCount == 1);
+    CHECK(perFileLookups == 0);
+
+    // Uploading state.cloudredirect must clear its negative cache entry.
+    const uint8_t payload[] = {'c', 'r', 'e', 'a', 't', 'e', 'd'};
+    CHECK(p.Upload("123/456/state.cloudredirect", payload, sizeof(payload)));
+    CHECK(p.Download("123/456/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "created");
+}
+
+// 14. PrefetchAccountStateFiles negative-caches apps missing state.cloudredirect
+//     so Download/CheckExists do 0 per-app files.list queries.
+void TestPrefetchStateFilesNegativeCachesMissingApps() {
+    auto tr = std::make_unique<MockDriveTransport>(
+        [](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[
+                    {"id":"app_100","name":"100","mimeType":"application/vnd.google-apps.folder"},
+                    {"id":"app_200","name":"200","mimeType":"application/vnd.google-apps.folder"},
+                    {"id":"app_300","name":"300","mimeType":"application/vnd.google-apps.folder"}
+                ]})");
+            if (q.find("name='state.cloudredirect' and mimeType!='application/vnd.google-apps.folder'") != std::string::npos)
+                return JsonOk(R"({"files":[
+                    {"id":"st_100","parents":["app_100"]},
+                    {"id":"st_200","parents":["app_200"]}
+                ]})");
+            if (std::string(method) == "GET" && path == "/drive/v3/files/st_100?alt=media")
+                return JsonOk("s100");
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<uint8_t> data;
+    CHECK(p.Download("123/100/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "s100");
+    CHECK(!p.Download("123/300/state.cloudredirect", data));
+    CHECK(p.CheckExists("123/300/state.cloudredirect") == ICloudProvider::ExistsStatus::Missing);
+
+    int app300ListCount = raw->Count([](const RecordedReq& r) {
+        return IsFilesListQuery(r) &&
+               DecodedQuery(r.path).find("'app_300' in parents") != std::string::npos;
+    });
+    CHECK(app300ListCount == 0);
+}
+
 } // namespace
 
 int main() {
@@ -652,6 +769,8 @@ int main() {
     TestDuplicateCleanupDeferredUnderRateLimit();
     TestListCheckedUsesCachedSubfolder();
     TestPrefetchAccountAppsCachesStateFilesInOneQuery();
+    TestListedAppFolderNegativeCacheAvoidsRedundantQueries();
+    TestPrefetchStateFilesNegativeCachesMissingApps();
 
     if (g_failures == 0) {
         std::printf("ALL google_drive_tests PASSED\n");

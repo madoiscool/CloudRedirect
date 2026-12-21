@@ -141,7 +141,8 @@ static void InvalidateServeCache(uint32_t accountId, uint32_t appId) {
 static constexpr int64_t kConcurrentFetchWindowMs = 10000;
 static void RefreshServeCache(uint32_t accountId, uint32_t appId,
                               const StateFetchResult& result) {
-    if (result.status != StateFetchStatus::Ok) return; // only cache good reads
+    if (result.status != StateFetchStatus::Ok &&
+        result.status != StateFetchStatus::NotFound) return; // only cache authoritative reads
     std::lock_guard<std::mutex> lk(g_serveCacheMtx);
     uint64_t key = ServeCacheKey(accountId, appId);
     auto existing = g_serveCache.find(key);
@@ -152,12 +153,17 @@ static void RefreshServeCache(uint32_t accountId, uint32_t appId,
         return;  // older out-of-order completion -- keep the fresher higher-CN entry
     }
     ServeCacheEntry e;
-    e.cn = result.state.cn;
+    if (result.status == StateFetchStatus::NotFound) {
+        e.cn = 0;
+        e.foreignSession = false;
+    } else {
+        e.cn = result.state.cn;
+        // Unknown own id (0) -> any session counts as foreign (conservative).
+        uint64_t own = g_ownClientId.load(std::memory_order_relaxed);
+        e.foreignSession = result.state.hasActiveSession() &&
+                           result.state.session.clientId != own;
+    }
     e.fetchedAtMs = NowMs();
-    // Unknown own id (0) -> any session counts as foreign (conservative).
-    uint64_t own = g_ownClientId.load(std::memory_order_relaxed);
-    e.foreignSession = result.state.hasActiveSession() &&
-                       result.state.session.clientId != own;
     e.result = result;
     g_serveCache[key] = std::move(e);
 }
@@ -558,8 +564,13 @@ StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
             int64_t ageMs = NowMs() - e.fetchedAtMs;
             int64_t maxAgeMs = e.foreignSession ? kServeCacheForeignMaxAgeMs : kServeCacheMaxAgeMs;
             if (ageMs >= 0 && ageMs < maxAgeMs) {
-                LOG("[AppState] FetchCloudStateForServe app %u: cache hit (CN=%llu, age=%lldms)",
-                    appId, (unsigned long long)e.cn, (long long)ageMs);
+                if (e.result.status == StateFetchStatus::NotFound) {
+                    LOG("[AppState] FetchCloudStateForServe app %u: cache hit (NotFound, age=%lldms)",
+                        appId, (long long)ageMs);
+                } else {
+                    LOG("[AppState] FetchCloudStateForServe app %u: cache hit (CN=%llu, age=%lldms)",
+                        appId, (unsigned long long)e.cn, (long long)ageMs);
+                }
                 return e.result;
             }
         }
