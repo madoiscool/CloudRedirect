@@ -1,0 +1,559 @@
+#include "google_drive_provider.h"
+#include "http_util.h"
+#include "json.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                        \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+            ++g_failures;                                                  \
+        }                                                                  \
+    } while (0)
+
+// Stubs required by cloud_provider_base.cpp when linking without WinHTTP/libcurl.
+std::unique_ptr<IHttpTransport> CreateHttpTransport(const char* /*logTag*/) {
+    return nullptr;
+}
+std::unique_ptr<ITokenStore> CreateTokenStore() {
+    return nullptr;
+}
+
+namespace {
+
+using HttpUtil::HttpResp;
+
+constexpr const char* kRateLimitBody =
+    R"({"error":{"code":403,"message":"Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'drive.googleapis.com'","errors":[{"reason":"userRateLimitExceeded"}]}})";
+
+constexpr const char* kStorageQuotaBody =
+    R"({"error":{"code":403,"message":"The user's Drive storage quota has been exceeded.","errors":[{"reason":"storageQuotaExceeded"}]}})";
+
+struct RecordedReq {
+    std::string method;
+    std::string path;
+    std::string body;
+};
+
+using RequestHandler = std::function<HttpResp(const char* method, const std::string& path,
+                                              const std::string& body)>;
+
+class MockDriveTransport : public IHttpTransport {
+public:
+    explicit MockDriveTransport(RequestHandler handler) : m_handler(std::move(handler)) {}
+
+    bool Init() override { return true; }
+    void Shutdown() override {}
+    bool IsReady() const override { return true; }
+
+    HttpResp Request(const char* method, const char* /*host*/,
+                     const std::string& path, const std::string& body,
+                     const std::vector<std::string>& /*headers*/) override {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_reqs.push_back({method, path, body});
+        }
+        return m_handler(method, path, body);
+    }
+
+    HttpResp RequestUrl(const char* method, const std::string& fullUrl,
+                        const std::string& body,
+                        const std::vector<std::string>& /*headers*/) override {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_reqs.push_back({method, fullUrl, body});
+        }
+        return m_handler(method, fullUrl, body);
+    }
+
+    HttpResp AuthenticatedGetWithRedirect(const std::string& /*host*/,
+                                          const std::string& path,
+                                          const std::string& /*authHeader*/) override {
+        return Request("GET", "", path, "", {});
+    }
+
+    std::vector<RecordedReq> Requests() const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_reqs;
+    }
+
+    void ClearRequests() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_reqs.clear();
+    }
+
+    int Count(const std::function<bool(const RecordedReq&)>& pred) const {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        int n = 0;
+        for (const auto& r : m_reqs) {
+            if (pred(r)) ++n;
+        }
+        return n;
+    }
+
+private:
+    RequestHandler m_handler;
+    mutable std::mutex m_mtx;
+    std::vector<RecordedReq> m_reqs;
+};
+
+class MockTokenStore : public ITokenStore {
+public:
+    std::string Read(const std::string& /*path*/) override {
+        int64_t exp = (int64_t)time(nullptr) + 3600;
+        return R"({"access_token":"mock-access","refresh_token":"mock-refresh","expires_at":)" +
+               std::to_string(exp) + "}";
+    }
+    bool Write(const std::string& /*path*/, const std::string& /*json*/) override {
+        return true;
+    }
+    bool IsEncryptionAvailable() const override { return true; }
+};
+
+class TestableGDrive : public GoogleDriveProvider {
+public:
+    using GoogleDriveProvider::IsRateLimited;
+};
+
+bool IsFilesListQuery(const RecordedReq& r) {
+    return r.method == "GET" && r.path.rfind("/drive/v3/files?q=", 0) == 0;
+}
+
+bool IsFolderCreate(const RecordedReq& r) {
+    return r.method == "POST" && r.path.rfind("/drive/v3/files?", 0) == 0;
+}
+
+bool IsFileUploadCreate(const RecordedReq& r) {
+    return r.method == "POST" && r.path.rfind("/upload/drive/v3/files?", 0) == 0;
+}
+
+HttpResp JsonOk(const std::string& body) {
+    HttpResp r;
+    r.status = 200;
+    r.body = body;
+    return r;
+}
+
+HttpResp Json403RateLimit(const std::string& retryAfter = "") {
+    HttpResp r;
+    r.status = 403;
+    r.body = kRateLimitBody;
+    if (!retryAfter.empty()) r.headers["retry-after"] = retryAfter;
+    return r;
+}
+
+std::string DecodedQuery(const std::string& path) {
+    auto qpos = path.find("q=");
+    if (qpos == std::string::npos) return {};
+    auto amp = path.find('&', qpos);
+    std::string encoded = (amp == std::string::npos)
+                              ? path.substr(qpos + 2)
+                              : path.substr(qpos + 2, amp - (qpos + 2));
+    return HttpUtil::UrlDecode(encoded);
+}
+
+// Helper for a clean Drive hierarchy: CloudRedirect (root_id) -> 123 (acct_id) -> 456 (app_id).
+HttpResp BaseHierarchyHandler(const std::string& path, bool* handled) {
+    *handled = false;
+    std::string q = DecodedQuery(path);
+    if (q.find("name='CloudRedirect'") != std::string::npos) {
+        *handled = true;
+        return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+    }
+    if (q.find("name='123'") != std::string::npos && q.find("'root_id' in parents") != std::string::npos) {
+        *handled = true;
+        return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+    }
+    if (q.find("'acct_id' in parents and trashed=false") != std::string::npos) {
+        *handled = true;
+        return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+    }
+    if (q.find("'app_id' in parents and trashed=false") != std::string::npos) {
+        *handled = true;
+        return JsonOk(R"({"files":[]})");
+    }
+    return {};
+}
+
+// 1. CheckExists must return Error (not Missing) when folder/file lookup gets HTTP 403.
+void TestErrorNotTreatedAsMissingOnRead() {
+    MockDriveTransport* raw = nullptr;
+    auto handler = [](const char*, const std::string& path, const std::string&) {
+        bool handled = false;
+        auto base = BaseHierarchyHandler(path, &handled);
+        if (handled) return base;
+        // Subfolder lookup fails with HTTP 403 rate limit.
+        return Json403RateLimit();
+    };
+    auto tr = std::make_unique<MockDriveTransport>(handler);
+    raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    auto st = p.CheckExists("123/456/blobs/save.dat");
+    CHECK(st == ICloudProvider::ExistsStatus::Error);
+    CHECK(raw->Count(IsFolderCreate) == 0);
+}
+
+// 2. HTTP 403 during root/account/app/subfolder lookup must never call CreateDriveFolder.
+void TestErrorDoesNotCreateDuplicateFolders() {
+    // Part A: 403 on root lookup
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char*, const std::string&, const std::string&) {
+                return Json403RateLimit();
+            });
+        auto* raw = tr.get();
+        GoogleDriveProvider p;
+        p.SetBackoffUnitMsForTest(0);
+        p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+        const uint8_t payload[] = {'h', 'i'};
+        CHECK(!p.Upload("123/456/blobs/sub/save.dat", payload, sizeof(payload)));
+        CHECK(raw->Count(IsFolderCreate) == 0);
+    }
+
+    // Part B: root/account/app succeed, subfolder lookup returns 403
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [](const char*, const std::string& path, const std::string&) {
+                bool handled = false;
+                auto base = BaseHierarchyHandler(path, &handled);
+                if (handled) return base;
+                return Json403RateLimit();
+            });
+        auto* raw = tr.get();
+        GoogleDriveProvider p;
+        p.SetBackoffUnitMsForTest(0);
+        p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+        const uint8_t payload[] = {'h', 'i'};
+        CHECK(!p.Upload("123/456/blobs/sub/save.dat", payload, sizeof(payload)));
+        CHECK(raw->Count(IsFolderCreate) == 0);
+    }
+}
+
+// 3. HTTP 403 during file lookup in Upload must fail without POSTing a duplicate file.
+void TestErrorDoesNotCreateDuplicateFilesOnUpload() {
+    auto tr = std::make_unique<MockDriveTransport>(
+        [](const char*, const std::string& path, const std::string&) {
+            bool handled = false;
+            auto base = BaseHierarchyHandler(path, &handled);
+            if (handled) return base;
+            return Json403RateLimit();
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    const uint8_t payload[] = {'a', 'b', 'c'};
+    CHECK(!p.Upload("123/456/state.cloudredirect", payload, sizeof(payload)));
+    CHECK(raw->Count(IsFileUploadCreate) == 0);
+}
+
+// 4. Download uses cached file ID (0 files.list queries on 2nd download) and re-resolves on 404.
+void TestDownloadUsesCachedFileId() {
+    std::atomic<bool> staleFirstId{false};
+    auto tr = std::make_unique<MockDriveTransport>(
+        [&](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (q.find("'app_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"state_v1","name":"state.cloudredirect","mimeType":"application/octet-stream","size":"5"}]})");
+            if (q.find("name='state.cloudredirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"state_v2","createdTime":"2026-01-02T00:00:00Z"}]})");
+            if (std::string(method) == "GET" && path == "/drive/v3/files/state_v1?alt=media") {
+                if (staleFirstId.load()) {
+                    HttpResp r;
+                    r.status = 404;
+                    return r;
+                }
+                return JsonOk("hello");
+            }
+            if (std::string(method) == "GET" && path == "/drive/v3/files/state_v2?alt=media")
+                return JsonOk("world");
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<uint8_t> data;
+    CHECK(p.Download("123/456/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "hello");
+
+    raw->ClearRequests();
+    CHECK(p.Download("123/456/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "hello");
+    CHECK(raw->Count(IsFilesListQuery) == 0);
+
+    // Simulate stale ID returning 404 -> invalidates cache and re-resolves state_v2.
+    staleFirstId.store(true);
+    raw->ClearRequests();
+    CHECK(p.Download("123/456/state.cloudredirect", data));
+    CHECK(std::string(data.begin(), data.end()) == "world");
+    CHECK(raw->Count(IsFilesListQuery) == 1);
+}
+
+// 5. Upload trusts cached file ID without pre-verify files.list; re-resolves on 404.
+void TestUploadUsesCachedFileIdWithoutPreVerify() {
+    std::atomic<bool> staleFirstId{false};
+    auto tr = std::make_unique<MockDriveTransport>(
+        [&](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (q.find("'app_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"state_v1","name":"state.cloudredirect","mimeType":"application/octet-stream","size":"5"}]})");
+            if (q.find("name='state.cloudredirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"state_v2","createdTime":"2026-01-02T00:00:00Z"}]})");
+            if (std::string(method) == "PATCH" && path.find("/state_v1?") != std::string::npos) {
+                if (staleFirstId.load()) {
+                    HttpResp r;
+                    r.status = 404;
+                    return r;
+                }
+                return JsonOk(R"({"id":"state_v1"})");
+            }
+            if (std::string(method) == "PATCH" && path.find("/state_v2?") != std::string::npos)
+                return JsonOk(R"({"id":"state_v2"})");
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    const uint8_t payload[] = {'1', '2', '3'};
+    // First upload triggers account/app prefetch (which caches state_v1), then PATCHes directly.
+    CHECK(p.Upload("123/456/state.cloudredirect", payload, sizeof(payload)));
+
+    // Second upload must do 0 files.list queries.
+    raw->ClearRequests();
+    CHECK(p.Upload("123/456/state.cloudredirect", payload, sizeof(payload)));
+    CHECK(raw->Count(IsFilesListQuery) == 0);
+
+    // Simulate 404 on cached ID -> invalidates, re-resolves state_v2, PATCHes state_v2.
+    staleFirstId.store(true);
+    raw->ClearRequests();
+    CHECK(p.Upload("123/456/state.cloudredirect", payload, sizeof(payload)));
+    CHECK(raw->Count(IsFilesListQuery) == 1);
+    CHECK(raw->Count([](const RecordedReq& r) {
+              return r.method == "PATCH" && r.path.find("/state_v2?") != std::string::npos;
+          }) == 1);
+}
+
+// 6. PrefetchAccountApps resolves 5 app lookups with only 1 ListFolder query on the account folder.
+void TestPrefetchAccountAppsReducesQueries() {
+    auto tr = std::make_unique<MockDriveTransport>(
+        [](const char*, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[
+                    {"id":"a1","name":"100","mimeType":"application/vnd.google-apps.folder"},
+                    {"id":"a2","name":"200","mimeType":"application/vnd.google-apps.folder"},
+                    {"id":"a3","name":"300","mimeType":"application/vnd.google-apps.folder"}
+                ]})");
+            return JsonOk(R"({"files":[]})");
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    for (const char* app : {"100", "200", "300", "400", "500"}) {
+        auto st = p.CheckExists(std::string("123/") + app + "/state.cloudredirect");
+        CHECK(st == ICloudProvider::ExistsStatus::Missing);
+    }
+
+    int acctListCount = raw->Count([](const RecordedReq& r) {
+        return IsFilesListQuery(r) &&
+               DecodedQuery(r.path).find("'acct_id' in parents") != std::string::npos;
+    });
+    CHECK(acctListCount == 1);
+}
+
+// 7. UploadBatch does at most 1 lookup per item (no CheckExists + Upload double lookup).
+void TestUploadBatchNoDoubleLookup() {
+    std::atomic<int> nextId{1};
+    auto tr = std::make_unique<MockDriveTransport>(
+        [&](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (q.find("'app_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"blobs_id","name":"blobs","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (q.find("name='existing.bin'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"ex_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (q.find("name='new1.bin'") != std::string::npos ||
+                q.find("name='new2.bin'") != std::string::npos)
+                return JsonOk(R"({"files":[]})");
+            if (std::string(method) == "POST" && path.rfind("/upload/drive/v3/files?", 0) == 0) {
+                int id = nextId.fetch_add(1);
+                return JsonOk(R"({"id":"up_)" + std::to_string(id) + R"("})");
+            }
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<ICloudProvider::UploadItem> items = {
+        {"123/456/blobs/existing.bin", {1, 2}},
+        {"123/456/blobs/new1.bin", {3, 4}},
+        {"123/456/blobs/new2.bin", {5, 6}},
+    };
+    CHECK(p.UploadBatch(items));
+
+    int exLookups = raw->Count([](const RecordedReq& r) {
+        return IsFilesListQuery(r) && DecodedQuery(r.path).find("name='existing.bin'") != std::string::npos;
+    });
+    int n1Lookups = raw->Count([](const RecordedReq& r) {
+        return IsFilesListQuery(r) && DecodedQuery(r.path).find("name='new1.bin'") != std::string::npos;
+    });
+    int n2Lookups = raw->Count([](const RecordedReq& r) {
+        return IsFilesListQuery(r) && DecodedQuery(r.path).find("name='new2.bin'") != std::string::npos;
+    });
+    CHECK(exLookups == 1);
+    CHECK(n1Lookups == 1);
+    CHECK(n2Lookups == 1);
+    CHECK(raw->Count(IsFileUploadCreate) == 2); // existing.bin skipped
+}
+
+// 8. IsRateLimited handles 429 and Drive quota 403s, but NOT storageQuotaExceeded.
+void TestIsRateLimitedMatchesDriveQuotas() {
+    TestableGDrive p;
+    CHECK(p.IsRateLimited(429, ""));
+    CHECK(p.IsRateLimited(403, R"({"reason":"rateLimitExceeded"})"));
+    CHECK(p.IsRateLimited(403, R"({"reason":"userRateLimitExceeded"})"));
+    CHECK(p.IsRateLimited(403, kRateLimitBody));
+    CHECK(!p.IsRateLimited(403, kStorageQuotaBody));
+    CHECK(!p.IsRateLimited(404, "Quota exceeded"));
+    CHECK(!p.IsRateLimited(500, "internal"));
+}
+
+// 9. Shared cooldown pauses sibling threads on Retry-After, and Shutdown() wakes them immediately.
+void TestSharedCooldownAndShutdownWakeup() {
+    std::atomic<bool> firstHit{false};
+    auto tr = std::make_unique<MockDriveTransport>(
+        [&](const char*, const std::string&, const std::string&) {
+            firstHit.store(true);
+            return Json403RateLimit("5");
+        });
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    auto start = std::chrono::steady_clock::now();
+    std::thread t1([&]() { (void)p.CheckExists("123/456/state.cloudredirect"); });
+    while (!firstHit.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::thread t2([&]() { (void)p.CheckExists("123/456/cn.cloudredirect"); });
+
+    // Give t2 time to enter the shared cooldown wait, then interrupt via Shutdown().
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    p.Shutdown();
+    t1.join();
+    t2.join();
+    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count();
+    CHECK(elapsedMs < 1500);
+}
+
+// 10. When recently rate-limited, duplicate folder lookup returns oldest ID without merging.
+void TestDuplicateCleanupDeferredUnderRateLimit() {
+    std::atomic<bool> return403Once{true};
+    auto tr = std::make_unique<MockDriveTransport>(
+        [&](const char*, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (q.find("name='CloudRedirect'") != std::string::npos) {
+                if (return403Once.exchange(false)) {
+                    return Json403RateLimit();
+                }
+                return JsonOk(R"({"files":[
+                    {"id":"root_old","createdTime":"2026-01-01T00:00:00Z"},
+                    {"id":"root_dup","createdTime":"2026-01-02T00:00:00Z"}
+                ]})");
+            }
+            if (q.find("'root_old' in parents") != std::string::npos)
+                return JsonOk(R"({"files":[]})");
+            return JsonOk(R"({"files":[]})");
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<std::string> folders;
+    CHECK(p.ListSubfoldersChecked("123/", folders));
+
+    int dupListCount = raw->Count([](const RecordedReq& r) {
+        return IsFilesListQuery(r) &&
+               DecodedQuery(r.path).find("'root_dup' in parents") != std::string::npos;
+    });
+    int patchCount = raw->Count([](const RecordedReq& r) { return r.method == "PATCH"; });
+    CHECK(dupListCount == 0);
+    CHECK(patchCount == 0);
+}
+
+} // namespace
+
+int main() {
+    TestErrorNotTreatedAsMissingOnRead();
+    TestErrorDoesNotCreateDuplicateFolders();
+    TestErrorDoesNotCreateDuplicateFilesOnUpload();
+    TestDownloadUsesCachedFileId();
+    TestUploadUsesCachedFileIdWithoutPreVerify();
+    TestPrefetchAccountAppsReducesQueries();
+    TestUploadBatchNoDoubleLookup();
+    TestIsRateLimitedMatchesDriveQuotas();
+    TestSharedCooldownAndShutdownWakeup();
+    TestDuplicateCleanupDeferredUnderRateLimit();
+
+    if (g_failures == 0) {
+        std::printf("ALL google_drive_tests PASSED\n");
+        return 0;
+    }
+    std::printf("%d FAILURE(S)\n", g_failures);
+    return 1;
+}

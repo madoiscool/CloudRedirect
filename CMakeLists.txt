@@ -492,6 +492,38 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/pending_ops_journal_tests.cpp
     add_test(NAME pending_ops_journal_tests COMMAND pending_ops_journal_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/google_drive_tests.cpp
+   AND NOT TARGET google_drive_tests)
+    add_executable(google_drive_tests
+        tests/google_drive_tests.cpp
+        src/providers/google_drive.cpp
+        src/common/cloud_provider_base.cpp
+        src/common/json.cpp
+    )
+    target_include_directories(google_drive_tests PRIVATE src/common src/providers)
+    target_compile_definitions(google_drive_tests PRIVATE
+        CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+    if(WIN32)
+        target_include_directories(google_drive_tests PRIVATE src/platform/win)
+        target_sources(google_drive_tests PRIVATE
+            src/platform/win/http_util.cpp
+            src/platform/win/log.cpp
+            src/platform/win/platform_win.cpp
+        )
+        target_link_libraries(google_drive_tests PRIVATE Bcrypt Shlwapi Advapi32 Crypt32 Shell32 Ole32)
+    else()
+        target_include_directories(google_drive_tests PRIVATE src/platform/linux)
+        target_sources(google_drive_tests PRIVATE
+            src/platform/linux/http_util.cpp
+            src/platform/linux/log.cpp
+            src/platform/linux/platform_linux.cpp
+            src/platform/linux/file_util.cpp
+        )
+        target_link_libraries(google_drive_tests PRIVATE pthread dl)
+    endif()
+    add_test(NAME google_drive_tests COMMAND google_drive_tests)
+endif()
+
 # ── UI (Windows only) ───────────────────────────────────────────────────
 
 if(WIN32)

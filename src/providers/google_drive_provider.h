@@ -37,17 +37,24 @@ protected:
     const char* AuthFailureName() const override { return "Google Drive"; }
     std::string BuildRefreshBody(const std::string& refreshToken) const override;
     bool IsRateLimited(int status, const std::string& body) const override;
+    int MinApiSpacingMs() const override { return 150; }
+    int MaxApiSpacingMs() const override { return 3000; }
+    int MaxConcurrentRequests() const override { return 3; }
 
 private:
     // Google Drive folder/file ID cache
     std::unordered_map<std::string, std::string> m_folders;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL
     std::unordered_map<std::string, std::string> m_files;
+    std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> m_prefetchedAccounts;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_prefetchedAppFolders;
     std::recursive_mutex m_folderMtx;
     std::recursive_mutex m_folderCreateMtx;  // serializes find-or-create to prevent duplicate folders
+    std::mutex m_prefetchMtx;                // serializes one-shot account/app prefetch (lock order: m_prefetchMtx -> m_folderMtx)
 
     enum class LookupStatus { Missing, Exists, Error };
     enum class UploadStatus { Success, MissingTarget, Error };
+    enum class DownloadStatus { Ok, NotFound, Error };
 
     // Folder management (Drive is ID-based, not path-based)
     std::string EscapeQuery(const std::string& s) const;
@@ -67,6 +74,8 @@ private:
     LookupStatus LookupAccountFolder(uint32_t accountId, std::string* outId = nullptr);
     LookupStatus LookupAppFolder(uint32_t accountId, uint32_t appId,
                                  std::string* outId = nullptr);
+    bool PrefetchAccountApps(uint32_t accountId, const std::string& accountFolderId);
+    void PrefetchAppFolder(const std::string& appFolderId);
     std::string FindDriveFolder(const std::string& name, const std::string& parentId);
     std::string CreateDriveFolder(const std::string& name, const std::string& parentId);
     std::string GetRootFolder();
@@ -100,12 +109,16 @@ private:
     bool ListRecursive(const std::string& folderId, const std::string& prefix,
                        std::vector<RemoteFile>& out,
                        bool* outComplete = nullptr, int depth = 0);
+    DownloadStatus DownloadFileByIdStatus(const std::string& fileId,
+                                            std::vector<uint8_t>& outData);
     std::optional<std::vector<uint8_t>> DownloadFileById(const std::string& fileId);
     LookupStatus FindFileInFolderStatus(const std::string& name, const std::string& folderId,
                                         std::string* outId = nullptr);
     DuplicateFileIdsResult FindDuplicateFileIdsInFolder(const std::string& name,
                                                         const std::string& folderId);
     std::string FindFileInFolder(const std::string& name, const std::string& folderId);
+    bool UploadInternal(const std::string& path, const uint8_t* data, size_t len,
+                        bool skipIfExists, bool* outSkipped);
     UploadStatus UploadOrUpdate(const std::string& name, const std::string& folderId,
                                 const uint8_t* data, size_t len, int64_t timestamp,
                                 const std::string& existingId = {});

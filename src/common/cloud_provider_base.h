@@ -104,6 +104,12 @@ public:
     void Shutdown() override;
     bool IsAuthenticated() const override;
 
+    // Test hooks for unit tests using mock transport/token store.
+    void InitForTest(std::unique_ptr<IHttpTransport> transport,
+                     std::unique_ptr<ITokenStore> tokenStore,
+                     const std::string& tokenPath = "test_tokens.json");
+    void SetBackoffUnitMsForTest(int ms);
+
     // Utility
 
     // Sentinel returned in appId for account-only prefix paths like "{accountId}/".
@@ -125,6 +131,36 @@ protected:
     virtual const char* AuthFailureName() const = 0;
     virtual const char* ApiHost() const = 0;
     virtual bool IsRateLimited(int status, const std::string& body) const = 0;
+
+    // Provider-specific rate-limit tuning hooks.
+    virtual int MinApiSpacingMs() const { return 60; }
+    virtual int MaxApiSpacingMs() const { return 2000; }
+    virtual int MaxConcurrentRequests() const { return 0; } // 0 = unlimited
+
+    // RAII guard enforcing MaxConcurrentRequests() per provider.
+    class RequestSlot {
+    public:
+        RequestSlot() = default;
+        explicit RequestSlot(CloudProviderBase* owner) : m_owner(owner) {}
+        RequestSlot(const RequestSlot&) = delete;
+        RequestSlot& operator=(const RequestSlot&) = delete;
+        RequestSlot(RequestSlot&& other) noexcept : m_owner(other.m_owner) {
+            other.m_owner = nullptr;
+        }
+        RequestSlot& operator=(RequestSlot&& other) noexcept {
+            if (this != &other) {
+                Release();
+                m_owner = other.m_owner;
+                other.m_owner = nullptr;
+            }
+            return *this;
+        }
+        ~RequestSlot() { Release(); }
+
+    private:
+        void Release();
+        CloudProviderBase* m_owner = nullptr;
+    };
 
     // Shared state
 
@@ -151,6 +187,14 @@ protected:
     // Shared methods
 
     void ThrottleApiCall();
+    static int ParseRetryAfterMs(const HttpUtil::HttpResp& resp);
+    void RecordRateLimit(const HttpUtil::HttpResp& resp);
+    void RecordApiSuccess();
+    bool WasRecentlyRateLimited(int windowSeconds = 120) const;
+    bool SleepInterruptible(int delayMs);
+    bool IsShuttingDown() const { return m_shuttingDown.load(std::memory_order_acquire); }
+    int BackoffUnitMs() const { return m_backoffUnitMs.load(std::memory_order_relaxed); }
+    RequestSlot AcquireRequestSlot();
     bool LoadTokens();
     bool SaveTokens();
     bool TokenValid() const;
@@ -176,6 +220,19 @@ protected:
     HttpUtil::HttpResp AuthenticatedGetWithRedirect(const std::string& path);
 
 private:
+    std::atomic<uint64_t> m_cooldownUntilMs{0};
+    std::atomic<uint64_t> m_lastRateLimitMs{0};
+    std::atomic<int> m_consecutiveRateLimits{0};
+    std::atomic<int> m_adaptiveSpacingMs{0};
+    std::atomic<int> m_backoffUnitMs{1000};
+    std::atomic<bool> m_shuttingDown{false};
+    mutable std::mutex m_cooldownMtx;
+    std::condition_variable m_cooldownCv;
+    std::mutex m_inflightMtx;
+    std::condition_variable m_inflightCv;
+    int m_inflightCount = 0;
+
+    void ResetRateLimitState();
     bool InitSession(const std::string& tokenPath);
     bool RefreshAccessToken();
 };
