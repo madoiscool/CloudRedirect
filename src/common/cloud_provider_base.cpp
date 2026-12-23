@@ -4,6 +4,7 @@
 #include "json.h"
 #include "log.h"
 
+#include <algorithm>
 #include <charconv>
 #include <ctime>
 #include <thread>
@@ -12,6 +13,33 @@
 #include <random>
 
 using HttpUtil::HttpResp;
+
+namespace {
+uint64_t SteadyNowMs() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<milliseconds>(
+        steady_clock::now().time_since_epoch()).count();
+}
+
+std::string SanitizeBodySnippet(const std::string& body, size_t maxLen = 200) {
+    std::string out;
+    out.reserve((std::min)(body.size(), maxLen));
+    bool prevSpace = false;
+    for (char c : body) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!out.empty() && !prevSpace) {
+                out.push_back(' ');
+                prevSpace = true;
+            }
+        } else {
+            out.push_back(c);
+            prevSpace = false;
+        }
+        if (out.size() >= maxLen) break;
+    }
+    return out;
+}
+} // namespace
 
 // HTTP 429/403 hit counter for batch throughput telemetry.
 std::atomic<uint64_t> g_rateLimitHits{0};
@@ -49,23 +77,131 @@ bool CloudProviderBase::ParsePath(const std::string& path,
     return true;
 }
 
-// ── ThrottleApiCall ────────────────────────────────────────────────────────
+// ── ThrottleApiCall & shared rate-limit coordination ───────────────────────
+
+int CloudProviderBase::ParseRetryAfterMs(const HttpResp& resp) {
+    auto it = resp.headers.find("retry-after");
+    if (it == resp.headers.end() || it->second.empty()) return 0;
+    const std::string& val = it->second;
+    size_t pos = 0;
+    while (pos < val.size() && (val[pos] == ' ' || val[pos] == '\t')) ++pos;
+    int seconds = 0;
+    auto r = std::from_chars(val.data() + pos, val.data() + val.size(), seconds);
+    if (r.ec != std::errc{} || seconds <= 0) return 0;
+    int ms = (seconds > 60) ? 60000 : seconds * 1000;
+    return (std::max)(1000, ms);
+}
+
+bool CloudProviderBase::SleepInterruptible(int delayMs) {
+    if (delayMs <= 0) return !IsShuttingDown();
+    std::unique_lock<std::mutex> lock(m_cooldownMtx);
+    bool stopped = m_cooldownCv.wait_for(
+        lock, std::chrono::milliseconds(delayMs),
+        [this] { return m_shuttingDown.load(std::memory_order_acquire); });
+    return !stopped;
+}
+
+void CloudProviderBase::RecordRateLimit(const HttpResp& resp) {
+    g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
+    int consecutive = m_consecutiveRateLimits.fetch_add(1, std::memory_order_relaxed) + 1;
+    uint64_t now = SteadyNowMs();
+    m_lastRateLimitMs.store(now, std::memory_order_release);
+
+    int cooldownMs = ParseRetryAfterMs(resp);
+    if (cooldownMs <= 0) {
+        int unit = m_backoffUnitMs.load(std::memory_order_relaxed);
+        if (unit > 0) {
+            int shift = (std::min)(consecutive - 1, 5);
+            cooldownMs = (std::min)(30000, unit * (1 << shift));
+        }
+    }
+
+    if (cooldownMs > 0) {
+        uint64_t target = now + (uint64_t)cooldownMs;
+        uint64_t cur = m_cooldownUntilMs.load(std::memory_order_acquire);
+        while (target > cur &&
+               !m_cooldownUntilMs.compare_exchange_weak(
+                   cur, target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+    }
+
+    int minSpacing = MinApiSpacingMs();
+    int maxSpacing = MaxApiSpacingMs();
+    int curSpacing = m_adaptiveSpacingMs.load(std::memory_order_relaxed);
+    if (curSpacing <= 0) curSpacing = minSpacing;
+    int nextSpacing = (std::min)(maxSpacing, curSpacing * 2);
+    m_adaptiveSpacingMs.store(nextSpacing, std::memory_order_relaxed);
+}
+
+void CloudProviderBase::RecordApiSuccess() {
+    m_consecutiveRateLimits.store(0, std::memory_order_relaxed);
+    int minSpacing = MinApiSpacingMs();
+    int curSpacing = m_adaptiveSpacingMs.load(std::memory_order_relaxed);
+    if (curSpacing > minSpacing) {
+        m_adaptiveSpacingMs.store((std::max)(minSpacing, curSpacing - 10),
+                                  std::memory_order_relaxed);
+    }
+}
+
+bool CloudProviderBase::WasRecentlyRateLimited(int windowSeconds) const {
+    uint64_t last = m_lastRateLimitMs.load(std::memory_order_acquire);
+    if (last == 0) return false;
+    uint64_t now = SteadyNowMs();
+    return now >= last && (now - last) < (uint64_t)windowSeconds * 1000;
+}
+
+void CloudProviderBase::RequestSlot::Release() {
+    if (!m_owner) return;
+    CloudProviderBase* owner = m_owner;
+    m_owner = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(owner->m_inflightMtx);
+        if (owner->m_inflightCount > 0) --owner->m_inflightCount;
+    }
+    owner->m_inflightCv.notify_one();
+}
+
+CloudProviderBase::RequestSlot CloudProviderBase::AcquireRequestSlot() {
+    int maxConcurrent = MaxConcurrentRequests();
+    if (maxConcurrent <= 0) return {};
+    std::unique_lock<std::mutex> lock(m_inflightMtx);
+    m_inflightCv.wait(lock, [this, maxConcurrent] {
+        return m_inflightCount < maxConcurrent ||
+               m_shuttingDown.load(std::memory_order_acquire);
+    });
+    if (m_shuttingDown.load(std::memory_order_acquire)) return {};
+    ++m_inflightCount;
+    return RequestSlot(this);
+}
+
+void CloudProviderBase::ResetRateLimitState() {
+    m_shuttingDown.store(false, std::memory_order_release);
+    m_cooldownUntilMs.store(0, std::memory_order_release);
+    m_lastRateLimitMs.store(0, std::memory_order_release);
+    m_consecutiveRateLimits.store(0, std::memory_order_relaxed);
+    m_adaptiveSpacingMs.store(MinApiSpacingMs(), std::memory_order_relaxed);
+    m_lastApiCallTick.store(0, std::memory_order_release);
+}
 
 void CloudProviderBase::ThrottleApiCall() {
-    using namespace std::chrono;
+    if (IsShuttingDown()) return;
+    int spacing = m_adaptiveSpacingMs.load(std::memory_order_relaxed);
+    if (spacing <= 0) spacing = MinApiSpacingMs();
+
     uint64_t desired, last;
     do {
         last = m_lastApiCallTick.load(std::memory_order_acquire);
-        uint64_t now = (uint64_t)duration_cast<milliseconds>(
-            steady_clock::now().time_since_epoch()).count();
-        // 60ms min spacing (~16 req/s); headroom over Google's ~10 req/s soft limit.
-        desired = (last != 0 && now < last + 60) ? last + 60 : now;
+        uint64_t now = SteadyNowMs();
+        uint64_t cooldown = m_cooldownUntilMs.load(std::memory_order_acquire);
+        uint64_t earliest = (now < cooldown) ? cooldown : now;
+        desired = (last != 0 && earliest < last + (uint64_t)spacing)
+                      ? (last + (uint64_t)spacing)
+                      : earliest;
     } while (!m_lastApiCallTick.compare_exchange_weak(last, desired,
                 std::memory_order_acq_rel, std::memory_order_acquire));
-    uint64_t now = (uint64_t)duration_cast<milliseconds>(
-        steady_clock::now().time_since_epoch()).count();
+    uint64_t now = SteadyNowMs();
     if (now < desired)
-        std::this_thread::sleep_for(milliseconds(desired - now));
+        SleepInterruptible((int)(desired - now));
 }
 
 // ── Token lifecycle ────────────────────────────────────────────────────────
@@ -237,14 +373,23 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
     static thread_local std::mt19937 rng{std::random_device{}()};
 
     HttpResp lastResp;
+    bool lastAttemptRateLimited = false;
+    static constexpr int kRateLimitMultipliers[] = {1, 3, 7, 15};
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (IsShuttingDown()) return lastResp;
         if (attempt > 0) {
-            int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
+            int unit = m_backoffUnitMs.load(std::memory_order_relaxed);
+            int mult = lastAttemptRateLimited
+                           ? kRateLimitMultipliers[(std::min)(attempt - 1, 3)]
+                           : (1 << (attempt - 1));
+            int baseMs = unit * mult; // RL: 1s, 3s, 7s, 15s; timeout: 1s, 2s, 4s, 8s
+            int jitter = (baseMs > 1) ? std::uniform_int_distribution<int>(0, baseMs / 2)(rng) : 0;
             int delayMs = baseMs + jitter;
-            LOG("%s Backoff %s %s: attempt %d, waiting %dms",
-                LogTag(), method, path.c_str(), attempt + 1, delayMs);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            if (delayMs > 0) {
+                LOG("%s Backoff %s %s: attempt %d, waiting %dms",
+                    LogTag(), method, path.c_str(), attempt + 1, delayMs);
+                if (!SleepInterruptible(delayMs)) return lastResp;
+            }
         }
         auto token = GetAccessToken();
         if (token.empty()) {
@@ -252,10 +397,15 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
             return {};
         }
         ThrottleApiCall();
+        if (IsShuttingDown()) return lastResp;
         std::vector<std::string> hdrs = {"Authorization: Bearer " + token};
         if (!contentType.empty())
             hdrs.push_back("Content-Type: " + contentType);
-        lastResp = Request(method, ApiHost(), path, body, hdrs);
+        {
+            auto slot = AcquireRequestSlot();
+            if (MaxConcurrentRequests() > 0 && IsShuttingDown()) return lastResp;
+            lastResp = Request(method, ApiHost(), path, body, hdrs);
+        }
         // A rejected TLS handshake or untrusted certificate fails identically on every attempt.
         if (lastResp.tlsFailure) {
             LOG("%s TLS failure for %s %s, not retrying", LogTag(), method, path.c_str());
@@ -263,12 +413,23 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         }
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
         bool timedOut = (lastResp.status == 0);
-        if (!rateLimited && !timedOut) return lastResp;
+        if (!rateLimited && !timedOut) {
+            if (lastResp.status >= 200 && lastResp.status < 300)
+                RecordApiSuccess();
+            return lastResp;
+        }
+        lastAttemptRateLimited = rateLimited;
         if (rateLimited)
-            g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
-        LOG("%s %s (%s attempt %d, HTTP %d), retrying",
-            LogTag(), rateLimited ? "Rate limited" : "Timeout",
-            method, attempt + 1, lastResp.status);
+            RecordRateLimit(lastResp);
+        if (rateLimited && attempt == 0 && !lastResp.body.empty()) {
+            LOG("%s Rate limited (%s attempt 1, HTTP %d): %s",
+                LogTag(), method, lastResp.status,
+                SanitizeBodySnippet(lastResp.body).c_str());
+        } else {
+            LOG("%s %s (%s attempt %d, HTTP %d), retrying",
+                LogTag(), rateLimited ? "Rate limited" : "Timeout",
+                method, attempt + 1, lastResp.status);
+        }
     }
     LOG("%s Retries exhausted for %s %s (HTTP %d)", LogTag(), method, path.c_str(), lastResp.status);
     return lastResp;
@@ -298,6 +459,7 @@ bool CloudProviderBase::InitSession(const std::string& tokenPath) {
 
 bool CloudProviderBase::Init(const std::string& configPath) {
     if (m_initialized) return true;
+    ResetRateLimitState();
     m_initialized = InitSession(configPath);
     if (m_initialized)
         LOG("%s Initialized (tokens: %s)", ProviderTag(), configPath.c_str());
@@ -306,8 +468,27 @@ bool CloudProviderBase::Init(const std::string& configPath) {
     return m_initialized;
 }
 
+void CloudProviderBase::InitForTest(std::unique_ptr<IHttpTransport> transport,
+                                    std::unique_ptr<ITokenStore> tokenStore,
+                                    const std::string& tokenPath) {
+    ResetRateLimitState();
+    m_tokenPath = tokenPath;
+    m_transport = std::move(transport);
+    m_tokenStore = std::move(tokenStore);
+    if (m_transport) m_transport->Init();
+    LoadTokens();
+    m_initialized = true;
+}
+
+void CloudProviderBase::SetBackoffUnitMsForTest(int ms) {
+    m_backoffUnitMs.store(ms, std::memory_order_relaxed);
+}
+
 void CloudProviderBase::Shutdown() {
+    m_shuttingDown.store(true, std::memory_order_release);
     m_initialized = false;
+    m_cooldownCv.notify_all();
+    m_inflightCv.notify_all();
     // Transport stays alive until unique_ptr destructor (after inflight drain).
     LOG("%s Shutdown", ProviderTag());
 }

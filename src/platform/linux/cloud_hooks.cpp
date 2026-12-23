@@ -510,14 +510,18 @@ static void EnsureInitialized() {
             });
         }
 
-        // Re-pull cloud every 60s for cross-device playtime. Tracked thread (joined at shutdown).
+        // Re-pull cloud every 180s for cross-device playtime. Tracked thread (joined at shutdown).
         g_cloudPollerThread = std::thread([] {
             for (;;) {
-                for (int i = 0; i < 60 && !g_shuttingDown.load(std::memory_order_acquire); ++i)
+                for (int i = 0; i < 180 && !g_shuttingDown.load(std::memory_order_acquire); ++i)
                     sleep(1);
                 if (g_shuttingDown.load(std::memory_order_acquire)) break;
                 // Pure playtime feature: skip the cloud pull + live push when off.
                 if (!MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) continue;
+                if (CloudStorage::IsForegroundSyncActive() ||
+                    CloudStorage::IsProviderRecentlyRateLimited(60)) {
+                    continue;
+                }
                 auto changed = StatsStore::RefreshFromCloud(CloudIntercept::GetNamespaceApps());
                 if (!changed.empty() && LivePlaytime::Ready()) {
                     PB::Writer body = StatsHandlers::BuildLastPlayedNotificationBody(changed);

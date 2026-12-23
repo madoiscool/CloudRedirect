@@ -30,7 +30,11 @@ namespace {
 
 // Staleness ceiling. Covers a download burst (serve runs right after the
 // GetChangelist that warmed the cache) while bounding cross-machine staleness.
-constexpr int64_t kServeCacheMaxAgeMs = 3000;
+constexpr int64_t kServeCacheMaxAgeMs = 15000;
+// Short burst-reuse window even when foreignSession is true (e.g., stale session
+// or g_ownClientId == 0 at startup) so parallel download RPCs reuse the state
+// just fetched by GetAppFileChangelist instead of re-downloading it 20+ times.
+constexpr int64_t kServeCacheForeignMaxAgeMs = 5000;
 
 struct ServeCacheEntry {
     uint64_t cn = 0;
@@ -45,6 +49,8 @@ struct ServeCacheEntry {
 std::mutex& g_serveCacheMtx = *new std::mutex();
 std::unordered_map<uint64_t, ServeCacheEntry>& g_serveCache =
     *new std::unordered_map<uint64_t, ServeCacheEntry>(); // key = (acct<<32)|app
+std::unordered_map<uint64_t, std::shared_future<StateFetchResult>>& g_serveInflight =
+    *new std::unordered_map<uint64_t, std::shared_future<StateFetchResult>>();
 
 // Own client id (NoteOwnClientId). Only foreign sessions disable the cache.
 std::atomic<uint64_t> g_ownClientId{0};
@@ -66,6 +72,9 @@ namespace {
 struct PendingPublishEntry {
     uint64_t generation = 0;
     std::shared_future<void> fut;
+    bool releaseRequested = false;
+    uint64_t releaseClientId = 0;
+    std::shared_ptr<std::atomic<bool>> releaseHandled;
 };
 std::mutex& g_pendingPublishMtx = *new std::mutex();
 std::unordered_map<uint64_t, PendingPublishEntry>& g_pendingPublish =
@@ -79,7 +88,26 @@ void SetPendingPublish(uint32_t accountId, uint32_t appId,
     PendingPublishEntry entry;
     entry.generation = ++g_pendingPublishGen;
     entry.fut = std::move(fut);
+    entry.releaseHandled = std::make_shared<std::atomic<bool>>(false);
     g_pendingPublish[ServeCacheKey(accountId, appId)] = std::move(entry);
+}
+
+bool TryGetPendingPublishRelease(uint32_t accountId, uint32_t appId,
+                                 uint64_t& outClientId) {
+    std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
+    auto it = g_pendingPublish.find(ServeCacheKey(accountId, appId));
+    if (it == g_pendingPublish.end() || !it->second.releaseRequested)
+        return false;
+    outClientId = it->second.releaseClientId;
+    return true;
+}
+
+void MarkPendingPublishReleaseHandled(uint32_t accountId, uint32_t appId) {
+    std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
+    auto it = g_pendingPublish.find(ServeCacheKey(accountId, appId));
+    if (it != g_pendingPublish.end() && it->second.releaseHandled) {
+        it->second.releaseHandled->store(true, std::memory_order_release);
+    }
 }
 
 void WaitForPendingPublish(uint32_t accountId, uint32_t appId) {
@@ -131,11 +159,23 @@ static void InvalidateServeCache(uint32_t accountId, uint32_t appId) {
     g_serveCache.erase(ServeCacheKey(accountId, appId));
 }
 
+static bool TryGetRecentServeCache(uint32_t accountId, uint32_t appId,
+                                   int64_t maxAgeMs, StateFetchResult& out) {
+    std::lock_guard<std::mutex> lk(g_serveCacheMtx);
+    auto it = g_serveCache.find(ServeCacheKey(accountId, appId));
+    if (it == g_serveCache.end()) return false;
+    int64_t ageMs = NowMs() - it->second.fetchedAtMs;
+    if (ageMs < 0 || ageMs >= maxAgeMs) return false;
+    out = it->second.result;
+    return true;
+}
+
 // Update serve cache. Reject lower-CN out-of-order completions while entry is fresh.
 static constexpr int64_t kConcurrentFetchWindowMs = 10000;
 static void RefreshServeCache(uint32_t accountId, uint32_t appId,
                               const StateFetchResult& result) {
-    if (result.status != StateFetchStatus::Ok) return; // only cache good reads
+    if (result.status != StateFetchStatus::Ok &&
+        result.status != StateFetchStatus::NotFound) return; // only cache authoritative reads
     std::lock_guard<std::mutex> lk(g_serveCacheMtx);
     uint64_t key = ServeCacheKey(accountId, appId);
     auto existing = g_serveCache.find(key);
@@ -146,12 +186,17 @@ static void RefreshServeCache(uint32_t accountId, uint32_t appId,
         return;  // older out-of-order completion -- keep the fresher higher-CN entry
     }
     ServeCacheEntry e;
-    e.cn = result.state.cn;
+    if (result.status == StateFetchStatus::NotFound) {
+        e.cn = 0;
+        e.foreignSession = false;
+    } else {
+        e.cn = result.state.cn;
+        // Unknown own id (0) -> any session counts as foreign (conservative).
+        uint64_t own = g_ownClientId.load(std::memory_order_relaxed);
+        e.foreignSession = result.state.hasActiveSession() &&
+                           result.state.session.clientId != own;
+    }
     e.fetchedAtMs = NowMs();
-    // Unknown own id (0) -> any session counts as foreign (conservative).
-    uint64_t own = g_ownClientId.load(std::memory_order_relaxed);
-    e.foreignSession = result.state.hasActiveSession() &&
-                       result.state.session.clientId != own;
     e.result = result;
     g_serveCache[key] = std::move(e);
 }
@@ -343,6 +388,18 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
         if (!DeserializeState(json, state)) {
             LOG("[AppState] FetchCloudState app %u: parse failed", appId);
             return { StateFetchStatus::ParseFailed, {} };
+        }
+        // Mark blobs already committed in the canonical cloud manifest as durable
+        // so VerifyAndHealManifestForPublish only needs to verify newly changed blobs.
+        {
+            std::vector<std::string> shas;
+            shas.reserve(state.files.size());
+            for (const auto& [name, fe] : state.files) {
+                if (fe.sha.size() == 20)
+                    shas.push_back(ShaToHex(fe.sha));
+            }
+            if (!shas.empty())
+                RecordDurableBlobShas(accountId, appId, shas);
         }
         // cn>0 with empty files is valid (user deleted all saves).
         // AutoCloudImport repopulates from disk if local files exist.
@@ -538,33 +595,57 @@ StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
     return { StateFetchStatus::Timeout, {} };
 }
 
-// Serve-path accessor: reuse a recent snapshot when provably safe, else live.
+// Serve-path accessor: reuse a recent snapshot when safe, and coalesce
+// concurrent live fetches for the same (account, app) so parallel download RPCs
+// share one network request instead of triggering a thundering herd.
 StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
+    const uint64_t key = ServeCacheKey(accountId, appId);
+    std::shared_future<StateFetchResult> sharedFut;
     {
         std::lock_guard<std::mutex> lk(g_serveCacheMtx);
-        auto it = g_serveCache.find(ServeCacheKey(accountId, appId));
+        auto it = g_serveCache.find(key);
         if (it != g_serveCache.end()) {
             const ServeCacheEntry& e = it->second;
             int64_t ageMs = NowMs() - e.fetchedAtMs;
-            // Reuse only when fresh and the snapshot had no foreign session;
-            // otherwise go live (under contention another machine may publish a
-            // newer state at any moment).
-            if (ageMs >= 0 && ageMs < kServeCacheMaxAgeMs && !e.foreignSession) {
-                LOG("[AppState] FetchCloudStateForServe app %u: cache hit (CN=%llu, age=%lldms)",
-                    appId, (unsigned long long)e.cn, (long long)ageMs);
+            int64_t maxAgeMs = e.foreignSession ? kServeCacheForeignMaxAgeMs : kServeCacheMaxAgeMs;
+            if (ageMs >= 0 && ageMs < maxAgeMs) {
+                if (e.result.status == StateFetchStatus::NotFound) {
+                    LOG("[AppState] FetchCloudStateForServe app %u: cache hit (NotFound, age=%lldms)",
+                        appId, (long long)ageMs);
+                } else {
+                    LOG("[AppState] FetchCloudStateForServe app %u: cache hit (CN=%llu, age=%lldms)",
+                        appId, (unsigned long long)e.cn, (long long)ageMs);
+                }
                 return e.result;
             }
         }
+        auto inflightIt = g_serveInflight.find(key);
+        if (inflightIt != g_serveInflight.end()) {
+            sharedFut = inflightIt->second;
+        } else {
+            auto prom = std::make_shared<std::promise<StateFetchResult>>();
+            sharedFut = prom->get_future().share();
+            g_serveInflight[key] = sharedFut;
+            std::thread([accountId, appId, key, prom]() {
+                StateFetchResult r{ StateFetchStatus::FetchFailed, {} };
+                try {
+                    r = FetchCloudState(accountId, appId);
+                } catch (...) {
+                    r = { StateFetchStatus::FetchFailed, {} };
+                }
+                {
+                    std::lock_guard<std::mutex> lk(g_serveCacheMtx);
+                    g_serveInflight.erase(key);
+                }
+                try { prom->set_value(std::move(r)); } catch (...) {}
+            }).detach();
+        }
     }
-    // Miss / stale / contention -> live fetch on bg thread (unbounded; BeginBatch needs fresh CN).
-    auto fetchFut = std::async(std::launch::async, [accountId, appId]() {
-        return FetchCloudState(accountId, appId);
-    });
-    CoopYield::PumpUntil([&fetchFut]() {
-        return fetchFut.wait_for(std::chrono::milliseconds(0)) ==
+    CoopYield::PumpUntil([&sharedFut]() {
+        return sharedFut.wait_for(std::chrono::milliseconds(0)) ==
                std::future_status::ready;
     });
-    return fetchFut.get();
+    return sharedFut.get();
 }
 
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
@@ -586,12 +667,15 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
         return false;
     }
 
-    // Refuse to move the changenumber backward, like the real server. Re-fetch the
-    // cloud CN and reject a stale RMW (e.g. the session lock republish) that would
-    // clobber a newer CN another machine published in the window. Equal CN is fine.
+    // Refuse to move the changenumber backward, like the real server. Reuse a
+    // very recent authoritative observation (<= 5s) when callers just fetched
+    // state right before publishing; otherwise re-fetch live. Equal CN is fine.
     {
-        auto current = FetchCloudStateLive(accountId, appId,
-                                           /*allowLegacyMigration=*/false);
+        StateFetchResult current;
+        if (!TryGetRecentServeCache(accountId, appId, /*maxAgeMs=*/5000, current)) {
+            current = FetchCloudStateLive(accountId, appId,
+                                          /*allowLegacyMigration=*/false);
+        }
         if (current.status == StateFetchStatus::Ok && current.state.cn > verified.cn) {
             LOG("[AppState] PublishCloudState app %u: REFUSED -- cloud CN=%llu is newer than "
                 "publish CN=%llu (would regress changelist); leaving cloud state intact",
@@ -620,18 +704,19 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
         return false;
     }
 
-    // Keep cn.cloudredirect in sync for lightweight CN probes.
-    if (state.cn > 0) {
-        std::string cnStr = std::to_string(state.cn);
+    // Keep cn.cloudredirect in sync for legacy clients on real CN publishes.
+    // Session lock updates (lockOnly=true) never change CN, so skip the extra upload.
+    if (!lockOnly && verified.cn > 0) {
+        std::string cnStr = std::to_string(verified.cn);
         std::string cnPath = CloudMetadataPath(accountId, appId,
             CloudIntercept::kCNFilename);
         g_stateProvider->Upload(cnPath,
             reinterpret_cast<const uint8_t*>(cnStr.data()), cnStr.size());
     }
 
-    // A local mutation just landed: the serve cache's snapshot is now stale.
-    // Drop it so the next serve read re-fetches (and re-warms with the new cn).
-    InvalidateServeCache(accountId, appId);
+    // Refresh the serve cache with the state we just published so immediate
+    // readers (e.g. GC, download serve) avoid re-downloading it.
+    RefreshServeCache(accountId, appId, { StateFetchStatus::Ok, verified });
 
     LOG("[AppState] PublishCloudState app %u: published CN=%llu, %zu files",
         appId, verified.cn, verified.files.size());
@@ -639,10 +724,27 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
 }
 
 void ReleaseCloudSession(uint32_t accountId, uint32_t appId, uint64_t clientId) {
+    // Request that any pending publish clear the session lock in the same upload
+    // to avoid a redundant state.cloudredirect write right after CompleteBatch(pub).
+    std::shared_ptr<std::atomic<bool>> handled;
+    {
+        std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
+        auto it = g_pendingPublish.find(ServeCacheKey(accountId, appId));
+        if (it != g_pendingPublish.end()) {
+            it->second.releaseRequested = true;
+            it->second.releaseClientId = clientId;
+            handled = it->second.releaseHandled;
+        }
+    }
     // Wait for any deferred CompleteBatch publish to land before releasing the
     // session. This ensures the cloud state is durable (at the batch CN) before
     // another machine can acquire and fetch it.
     WaitForPendingPublish(accountId, appId);
+    if (handled && handled->load(std::memory_order_acquire)) {
+        LOG("[AppState] ReleaseCloudSession app %u: session already cleared by pending publish (client=%llu)",
+            appId, (unsigned long long)clientId);
+        return;
+    }
 
     // Sync mutex: serialize state RMW to prevent interleaved publishes.
     auto syncMtx = AcquireAppSyncMutex(accountId, appId);

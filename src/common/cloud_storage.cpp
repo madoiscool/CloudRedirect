@@ -61,6 +61,9 @@ static std::unordered_set<std::string>   g_missingMetadataPaths;
 
 // Per-app blob path index: maps filename -> resolved cloud path (avoids fallback chain).
 static std::mutex                        g_blobIndexMutex;
+static std::condition_variable           g_blobIndexCV;
+static std::unordered_set<uint64_t>      g_blobIndexInFlight;
+static std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> g_blobIndexFailedAt;
 struct BlobIndex {
     std::unordered_map<std::string, std::string> filenameToPath; // filename -> full cloud path
     // sha1hex -> a cloud path holding that content. Identical-content files store
@@ -75,8 +78,8 @@ static std::unordered_map<uint64_t, BlobIndex> g_blobIndex; // key = (accountId<
 static std::mutex                                            g_durableBlobsMutex;
 static std::unordered_map<uint64_t, std::unordered_set<std::string>> g_durableBlobs; // (acct<<32|app) -> {sha1hex}
 
-static void RecordDurableBlobShas(uint32_t accountId, uint32_t appId,
-                                  const std::vector<std::string>& shaHexes) {
+void RecordDurableBlobShas(uint32_t accountId, uint32_t appId,
+                           const std::vector<std::string>& shaHexes) {
     if (shaHexes.empty()) return;
     uint64_t key = (static_cast<uint64_t>(accountId) << 32) | appId;
     std::lock_guard<std::mutex> lk(g_durableBlobsMutex);
@@ -167,6 +170,16 @@ bool IsShuttingDown() {
 static std::atomic<int>     g_foregroundSyncCount{0};
 static std::mutex           g_foregroundSyncMutex;
 static std::condition_variable g_foregroundSyncCV;
+
+bool IsProviderRecentlyRateLimited(int windowSeconds) {
+    InflightSyncScope guard;
+    if (!guard || !g_provider) return false;
+    return g_provider->IsRecentlyRateLimited(windowSeconds);
+}
+
+bool IsForegroundSyncActive() {
+    return g_foregroundSyncCount.load(std::memory_order_seq_cst) > 0;
+}
 
 ForegroundSyncScope::ForegroundSyncScope() {
     g_foregroundSyncCount.fetch_add(1, std::memory_order_seq_cst);
@@ -915,12 +928,22 @@ void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider
     }
     {
         std::lock_guard<std::mutex> lk(g_blobIndexMutex);
+        g_blobIndexFailedAt.clear();
+        g_blobIndexCV.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_blobIndexMutex);
         g_blobIndex.clear();
+        g_blobIndexFailedAt.clear();
+        g_blobIndexCV.notify_all();
     }
     // Do NOT zero g_foregroundSyncCount: a late ForegroundSyncScope dtor
     // would underflow it; the counter self-balances across restart.
 
     g_provider = std::move(provider);
+    if (g_provider && !g_localRoot.empty()) {
+        g_provider->SetLocalCacheDir(g_localRoot + "storage");
+    }
 
     ManifestStore_Init(g_localRoot, g_provider.get());
     TokenStore_Init(g_localRoot, g_provider.get());
@@ -947,6 +970,11 @@ void Shutdown() {
     {
         std::lock_guard<std::mutex> missingLock(g_missingMetadataMutex);
         g_missingMetadataPaths.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_blobIndexMutex);
+        g_blobIndexFailedAt.clear();
+        g_blobIndexCV.notify_all();
     }
 
     // Signal CloudWorkQueue workers to drain and exit.
@@ -1153,21 +1181,50 @@ static bool TryReadCachedBlob(const std::string& localPath,
 }
 
 // Resolve the actual cloud path for a blob by consulting the per-app index.
-// Populates the index with a single ListChecked on first call per app.
+// Populates the index with a single ListChecked on first call per app (singleflight
+// across concurrent threads with a short cooldown after failed listings).
 // Returns empty string if the blob is not found in the listing.
 static std::string ResolveBlobCloudPath(uint32_t accountId, uint32_t appId,
                                         const std::string& filename) {
+    static constexpr auto kFailCooldown = std::chrono::seconds(15);
     uint64_t key = (static_cast<uint64_t>(accountId) << 32) | appId;
     {
-        std::lock_guard<std::mutex> lk(g_blobIndexMutex);
-        auto it = g_blobIndex.find(key);
-        if (it != g_blobIndex.end() && it->second.populated) {
-            auto fit = it->second.filenameToPath.find(filename);
-            if (fit != it->second.filenameToPath.end())
-                return fit->second;
-            return {};
+        std::unique_lock<std::mutex> lk(g_blobIndexMutex);
+        for (;;) {
+            auto it = g_blobIndex.find(key);
+            if (it != g_blobIndex.end() && it->second.populated) {
+                auto fit = it->second.filenameToPath.find(filename);
+                if (fit != it->second.filenameToPath.end())
+                    return fit->second;
+                return {};
+            }
+            if (g_blobIndexInFlight.count(key) > 0) {
+                g_blobIndexCV.wait(lk, [key] {
+                    return g_blobIndexInFlight.count(key) == 0 ||
+                           g_shuttingDown.load(std::memory_order_acquire);
+                });
+                if (g_shuttingDown.load(std::memory_order_acquire))
+                    return {};
+                continue;
+            }
+            auto fit = g_blobIndexFailedAt.find(key);
+            if (fit != g_blobIndexFailedAt.end() &&
+                std::chrono::steady_clock::now() - fit->second < kFailCooldown) {
+                return {};
+            }
+            g_blobIndexInFlight.insert(key);
+            break;
         }
     }
+
+    struct InFlightGuard {
+        uint64_t key;
+        ~InFlightGuard() {
+            std::lock_guard<std::mutex> g(g_blobIndexMutex);
+            g_blobIndexInFlight.erase(key);
+            g_blobIndexCV.notify_all();
+        }
+    } inFlight{key};
 
     // Not populated yet -- list all blobs for this app.
     std::string blobPrefix = std::to_string(accountId) + "/" +
@@ -1175,6 +1232,8 @@ static std::string ResolveBlobCloudPath(uint32_t accountId, uint32_t appId,
     std::vector<ICloudProvider::FileInfo> remoteBlobs;
     bool complete = false;
     if (!g_provider || !g_provider->ListChecked(blobPrefix, remoteBlobs, &complete) || !complete) {
+        std::lock_guard<std::mutex> lk(g_blobIndexMutex);
+        g_blobIndexFailedAt[key] = std::chrono::steady_clock::now();
         return {}; // listing failed; caller falls through to trial-and-error
     }
 
@@ -1224,6 +1283,7 @@ static std::string ResolveBlobCloudPath(uint32_t accountId, uint32_t appId,
 
     {
         std::lock_guard<std::mutex> lk(g_blobIndexMutex);
+        g_blobIndexFailedAt.erase(key);
         // Only store if not already populated (avoids overwriting a fresher index
         // from a concurrent thread or re-inserting after invalidation).
         auto existing = g_blobIndex.find(key);
@@ -1264,6 +1324,7 @@ static void InvalidateBlobIndex(uint32_t accountId, uint32_t appId) {
     uint64_t key = (static_cast<uint64_t>(accountId) << 32) | appId;
     std::lock_guard<std::mutex> lk(g_blobIndexMutex);
     g_blobIndex.erase(key);
+    g_blobIndexFailedAt.erase(key);
 }
 
 std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
@@ -1329,12 +1390,16 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             LOG("[CloudStorage] RetrieveBlob: using caller expectedShaHex for %s", filename.c_str());
         }
 
-        // Cache-first: caller supplied cloud-authoritative SHA (from FetchCloudState).
-        // If local blob matches, skip network entirely.
-        if (!expectedShaHex.empty() && expectedShaHex == shaHex) {
+        // Cache-first: when we have a cloud-authoritative SHA (either from
+        // FetchCloudStateForServe or matching the caller's expectedShaHex), serve
+        // the local blob immediately if its SHA matches and skip network entirely.
+        const bool hasAuthoritativeSha =
+            (cloud.status == StateFetchStatus::Ok && !shaHex.empty()) ||
+            (!expectedShaHex.empty() && expectedShaHex == shaHex);
+        if (hasAuthoritativeSha) {
             std::vector<uint8_t> cached;
             if (TryReadCachedBlob(localPath, filename, cached) &&
-                ShaToHex(FileUtil::SHA1(cached.data(), cached.size())) == expectedShaHex) {
+                ShaToHex(FileUtil::SHA1(cached.data(), cached.size())) == shaHex) {
                 LOG("[CloudStorage] RetrieveBlob: cache hit (cloud SHA match): %s (%zu bytes)",
                     filename.c_str(), cached.size());
                 if (found) *found = true;
@@ -1998,6 +2063,7 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
     std::vector<ICloudProvider::FileInfo> remoteBlobs;
     bool fromCache = GetCachedBlobListing(accountId, appId, remoteBlobs);
     if (!fromCache) {
+        if (!WaitForForegroundSyncIdle("GC (pre-list)")) return -1;
         bool complete = false;
         if (!g_provider->ListChecked(blobPrefix, remoteBlobs, &complete) || !complete) {
             LOG("[GC] app=%u: listing incomplete or failed, refusing GC", appId);
@@ -2014,7 +2080,8 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
     }
 
     // Keep-set from authoritative cloud state (not local manifest, which is often incomplete).
-    CloudStorage::StateFetchResult cloudState = FetchCloudState(accountId, appId);
+    // Reuse the serve cache populated right before GC by PublishCloudState when running post-publish.
+    CloudStorage::StateFetchResult cloudState = FetchCloudStateForServe(accountId, appId);
     if (cloudState.status != CloudStorage::StateFetchStatus::Ok) {
         LOG("[GC] app=%u: cloud state unavailable (status=%d) -- refusing GC to avoid deleting referenced blobs",
             appId, (int)cloudState.status);
@@ -2161,6 +2228,7 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
 
     int deleted = 0;
     for (const auto& path : orphans) {
+        if (!WaitForForegroundSyncIdle("GC (delete)")) break;
         if (g_provider->Remove(path)) {
             ++deleted;
         } else {

@@ -20,6 +20,11 @@ public:
 
     virtual void Shutdown() = 0;
 
+    // Optional local cache directory (e.g. "<Steam>/cloud_redirect/storage").
+    // Providers that persist metadata/ID caches store them here so resetting
+    // the local CloudRedirect cache wipes them automatically.
+    virtual void SetLocalCacheDir(const std::string& /*dir*/) {}
+
     virtual bool IsAuthenticated() const = 0;
 
     virtual bool Upload(const std::string& path,
@@ -112,6 +117,9 @@ public:
     virtual std::string LastError() const { return {}; }
     // A standing notice from the server about this account (LuaCloud: read-only, storage full). Empty if none.
     virtual std::string Notice() const { return {}; }
+
+    // True if the provider observed a rate-limit response within windowSeconds.
+    virtual bool IsRecentlyRateLimited(int /*windowSeconds*/ = 120) const { return false; }
 
     virtual bool SupportsVersioning() const { return false; }
 
