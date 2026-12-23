@@ -1301,6 +1301,7 @@ RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBo
         PB::Writer body;
         return body;
     }
+    CloudStorage::ForegroundSyncScope fgScope;
     EnsureAppQuotaInjected(accountId, appId, nullptr);
     EnsureSaveFilesInjected(appId);
 
@@ -2263,8 +2264,18 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
 
             publishState.cn = publishCN;
             publishState.appBuildId = publishBuildId;
+            uint64_t relClientId = 0;
+            bool clearSessionInPublish = false;
+            if (CloudStorage::TryGetPendingPublishRelease(accountId, appId, relClientId) &&
+                (publishState.session.clientId == relClientId || relClientId == 0)) {
+                publishState.session = {};
+                clearSessionInPublish = true;
+            }
             if (CloudStorage::PublishCloudState(accountId, appId, publishState,
                                                 /*lockOnly=*/false)) {
+                if (clearSessionInPublish) {
+                    CloudStorage::MarkPendingPublishReleaseHandled(accountId, appId);
+                }
                 LOG("[NS] CompleteBatch(pub): publish %d/%d succeeded for app %u at CN=%llu",
                     attempt, kMaxAttempts, appId, (unsigned long long)publishCN);
                 if (!evicted.empty()) {
@@ -2295,8 +2306,19 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         // Resolve the barrier BEFORE GC — session release must not wait on housekeeping.
         publishPromise.set_value();
         // GC is best-effort housekeeping; run only when orphans could exist
-        // (deletes, evictions, or overwrites) and at most once every 30 min per app.
+        // (deletes, evictions, or overwrites), wait briefly to avoid contending
+        // with quick relaunches, skip under rate limit / foreground sync, and
+        // run at most once every 30 min per app.
         if (publishSucceeded && shouldRunAutoGc) {
+            for (int i = 0; i < 15 && !CloudStorage::IsShuttingDown(); ++i)
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (CloudStorage::IsShuttingDown()) return;
+            if (CloudStorage::IsForegroundSyncActive() ||
+                CloudStorage::IsProviderRecentlyRateLimited(60)) {
+                LOG("[NS] CompleteBatch(pub) app=%u: deferring auto-GC "
+                    "(foreground sync or recent rate limit)", appId);
+                return;
+            }
             static std::mutex s_autoGcMtx;
             static std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> s_lastAutoGc;
             static constexpr auto kAutoGcInterval = std::chrono::minutes(30);

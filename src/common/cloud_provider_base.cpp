@@ -373,11 +373,16 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
     static thread_local std::mt19937 rng{std::random_device{}()};
 
     HttpResp lastResp;
+    bool lastAttemptRateLimited = false;
+    static constexpr int kRateLimitMultipliers[] = {1, 3, 7, 15};
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (IsShuttingDown()) return lastResp;
         if (attempt > 0) {
             int unit = m_backoffUnitMs.load(std::memory_order_relaxed);
-            int baseMs = unit * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
+            int mult = lastAttemptRateLimited
+                           ? kRateLimitMultipliers[(std::min)(attempt - 1, 3)]
+                           : (1 << (attempt - 1));
+            int baseMs = unit * mult; // RL: 1s, 3s, 7s, 15s; timeout: 1s, 2s, 4s, 8s
             int jitter = (baseMs > 1) ? std::uniform_int_distribution<int>(0, baseMs / 2)(rng) : 0;
             int delayMs = baseMs + jitter;
             if (delayMs > 0) {
@@ -413,6 +418,7 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
                 RecordApiSuccess();
             return lastResp;
         }
+        lastAttemptRateLimited = rateLimited;
         if (rateLimited)
             RecordRateLimit(lastResp);
         if (rateLimited && attempt == 0 && !lastResp.body.empty()) {

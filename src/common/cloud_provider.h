@@ -118,6 +118,9 @@ public:
     // A standing notice from the server about this account (LuaCloud: read-only, storage full). Empty if none.
     virtual std::string Notice() const { return {}; }
 
+    // True if the provider observed a rate-limit response within windowSeconds.
+    virtual bool IsRecentlyRateLimited(int /*windowSeconds*/ = 120) const { return false; }
+
     virtual bool SupportsVersioning() const { return false; }
 
     virtual bool ListVersions(const std::string& /*path*/,

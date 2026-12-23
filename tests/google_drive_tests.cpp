@@ -1102,6 +1102,256 @@ void TestChangesApiCachesAndEvictsStatsJson() {
     std::filesystem::remove_all(cacheDir, ec);
 }
 
+// 19. Freshly created folders skip child lookup queries for nested uploads.
+void TestFreshlyCreatedFolderSkipsChildLookups() {
+    std::atomic<int> nextFolder{1};
+    auto tr = std::make_unique<MockDriveTransport>(
+        [&](const char* method, const std::string& path, const std::string& body) {
+            std::string q = DecodedQuery(path);
+            if (std::string(method) == "GET" && q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (std::string(method) == "GET" && q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (std::string(method) == "GET" && q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (std::string(method) == "GET" && q.find("'app_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[]})");
+            if (std::string(method) == "POST" && path == "/drive/v3/files?fields=id") {
+                int idx = nextFolder.fetch_add(1);
+                return JsonOk("{\"id\":\"fresh_" + std::to_string(idx) + "\"}");
+            }
+            if (std::string(method) == "POST" && path.find("/upload/drive/v3/files") == 0) {
+                return JsonOk(R"({"id":"blob_1","md5Checksum":"abc"})");
+            }
+            // Any child query inside a freshly created folder should never happen!
+            if (std::string(method) == "GET" && q.find("'fresh_") != std::string::npos) {
+                HttpResp r;
+                r.status = 500;
+                return r;
+            }
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::string payload = "save-bytes";
+    CHECK(p.Upload("123/456/blobs/dirA/dirB/save.bin/deadbeef",
+                   reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+
+    // Zero files.list GET queries targeting any freshly created folder ID.
+    int freshChildQueries = raw->Count([](const RecordedReq& r) {
+        if (r.method != "GET") return false;
+        std::string q = DecodedQuery(r.path);
+        return q.find("'fresh_") != std::string::npos;
+    });
+    CHECK(freshChildQueries == 0);
+}
+
+// 20. Remove() deletes directly by cached fileId after ListChecked() without name= lookup.
+void TestDeleteUsesListedFolderCache() {
+    auto tr = std::make_unique<MockDriveTransport>(
+        [](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (std::string(method) == "GET" && q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (std::string(method) == "GET" && q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (std::string(method) == "GET" && q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (std::string(method) == "GET" && q.find("name='blobs'") != std::string::npos &&
+                q.find("'app_id' in parents") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"blobs_id","name":"blobs","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (std::string(method) == "GET" && q.find("'blobs_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"save_dir","name":"save.bin","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (std::string(method) == "GET" && q.find("'save_dir' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"blob_file_42","name":"sha123","mimeType":"application/octet-stream","size":"10"}]})");
+            if (std::string(method) == "DELETE" && path == "/drive/v3/files/blob_file_42")
+                return JsonOk("{}");
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    auto* raw = tr.get();
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    CHECK(p.ListChecked("123/456/blobs/", files, &complete));
+    CHECK(complete);
+    CHECK(files.size() == 1);
+
+    raw->ClearRequests();
+    CHECK(p.Remove("123/456/blobs/save.bin/sha123"));
+
+    int nameLookups = raw->Count([](const RecordedReq& r) {
+        if (r.method != "GET") return false;
+        return DecodedQuery(r.path).find("name='sha123'") != std::string::npos;
+    });
+    int deletes = raw->Count([](const RecordedReq& r) {
+        return r.method == "DELETE" && r.path == "/drive/v3/files/blob_file_42";
+    });
+    CHECK(nameLookups == 0);
+    CHECK(deletes == 1);
+}
+
+// 21. Changes API keeps cached metadata when md5Checksum matches self-upload, evicts on mismatch.
+void TestChangesApiKeepsCacheOnSelfUploadMd5Match() {
+    auto cacheDir = std::filesystem::temp_directory_path() / "cr_test_gdrive_cache_21";
+    std::error_code ec;
+    std::filesystem::remove_all(cacheDir, ec);
+    std::filesystem::create_directories(cacheDir, ec);
+    std::string cacheDirStr = cacheDir.string();
+
+    // Known RFC 1321 MD5 of "state_v1" is d9b182d28b4b5c3c0a775b84738f2512
+    constexpr const char* kStateV1Md5 = "d9b182d28b4b5c3c0a775b84738f2512";
+    constexpr const char* kOtherMd5   = "00000000000000000000000000000000";
+
+    // Instance 1: download state.cloudredirect to seed folder/file IDs + startPageToken,
+    // then upload "state_v1" returning matching md5Checksum (stored with cache entry).
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [&](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" && path == "/drive/v3/changes/startPageToken")
+                    return JsonOk(R"({"startPageToken":"tok_1"})");
+                std::string q = DecodedQuery(path);
+                if (q.find("name='CloudRedirect'") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+                if (q.find("name='123'") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+                if (q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"app_456","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+                if (q.find("'app_456' in parents and trashed=false") != std::string::npos)
+                    return JsonOk(R"({"files":[{"id":"st_id","name":"state.cloudredirect","mimeType":"application/json","size":"8"}]})");
+                if (std::string(method) == "GET" && path == "/drive/v3/files/st_id?alt=media")
+                    return JsonOk("state_v0");
+                if (std::string(method) == "PATCH" && path.find("/upload/drive/v3/files/st_id") == 0) {
+                    return JsonOk(std::string(R"({"id":"st_id","md5Checksum":")") + kStateV1Md5 + R"("})");
+                }
+                HttpResp r;
+                r.status = 404;
+                return r;
+            });
+        GoogleDriveProvider p1;
+        p1.SetBackoffUnitMsForTest(0);
+        p1.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p1.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> initData;
+        CHECK(p1.Download("123/456/state.cloudredirect", initData));
+        std::string v1 = "state_v1";
+        CHECK(p1.Upload("123/456/state.cloudredirect",
+                        reinterpret_cast<const uint8_t*>(v1.data()), v1.size()));
+        p1.Shutdown();
+    }
+
+    // Instance 2: Changes API echoes st_id with the SAME md5Checksum -> cache hit, 0 alt=media GETs.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [&](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" &&
+                    path.rfind("/drive/v3/changes?pageToken=tok_1", 0) == 0) {
+                    return JsonOk(std::string(R"({"newStartPageToken":"tok_2","changes":[{"fileId":"st_id","removed":false,"file":{"id":"st_id","name":"state.cloudredirect","mimeType":"application/json","parents":["app_456"],"trashed":false,"md5Checksum":")") + kStateV1Md5 + R"("}}]})");
+                }
+                HttpResp r;
+                r.status = 500;
+                return r;
+            });
+        auto* raw = tr.get();
+        GoogleDriveProvider p2;
+        p2.SetBackoffUnitMsForTest(0);
+        p2.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p2.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p2.Download("123/456/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "state_v1");
+        CHECK(raw->Count([](const RecordedReq& r) {
+            return r.method == "GET" && r.path.find("alt=media") != std::string::npos;
+        }) == 0);
+        p2.Shutdown();
+    }
+
+    // Instance 3: Changes API reports DIFFERENT md5Checksum -> evicts cache and downloads state_v2.
+    {
+        auto tr = std::make_unique<MockDriveTransport>(
+            [&](const char* method, const std::string& path, const std::string&) {
+                if (std::string(method) == "GET" &&
+                    path.rfind("/drive/v3/changes?pageToken=tok_2", 0) == 0) {
+                    return JsonOk(std::string(R"({"newStartPageToken":"tok_3","changes":[{"fileId":"st_id","removed":false,"file":{"id":"st_id","name":"state.cloudredirect","mimeType":"application/json","parents":["app_456"],"trashed":false,"md5Checksum":")") + kOtherMd5 + R"("}}]})");
+                }
+                if (std::string(method) == "GET" && path == "/drive/v3/files/st_id?alt=media")
+                    return JsonOk("state_v2");
+                HttpResp r;
+                r.status = 500;
+                return r;
+            });
+        auto* raw = tr.get();
+        GoogleDriveProvider p3;
+        p3.SetBackoffUnitMsForTest(0);
+        p3.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+        p3.SetLocalCacheDir(cacheDirStr);
+
+        std::vector<uint8_t> data;
+        CHECK(p3.Download("123/456/state.cloudredirect", data));
+        CHECK(std::string(data.begin(), data.end()) == "state_v2");
+        CHECK(raw->Count([](const RecordedReq& r) {
+            return r.method == "GET" && r.path.find("alt=media") != std::string::npos;
+        }) == 1);
+        p3.Shutdown();
+    }
+
+    std::filesystem::remove_all(cacheDir, ec);
+}
+
+// 22. Resumable upload (> 5 MB) retries init up to 5 attempts under rate limit.
+void TestResumableUploadRetriesFiveTimes() {
+    std::atomic<int> initCalls{0};
+    auto tr = std::make_unique<MockDriveTransport>(
+        [&](const char* method, const std::string& path, const std::string&) {
+            std::string q = DecodedQuery(path);
+            if (std::string(method) == "GET" && q.find("name='CloudRedirect'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"root_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (std::string(method) == "GET" && q.find("name='123'") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"acct_id","createdTime":"2026-01-01T00:00:00Z"}]})");
+            if (std::string(method) == "GET" && q.find("'acct_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"app_id","name":"456","mimeType":"application/vnd.google-apps.folder"}]})");
+            if (std::string(method) == "GET" && q.find("'app_id' in parents and trashed=false") != std::string::npos)
+                return JsonOk(R"({"files":[{"id":"big_id","name":"big.bin","mimeType":"application/octet-stream"}]})");
+            if (std::string(method) == "PATCH" && path.find("uploadType=resumable") != std::string::npos) {
+                int n = initCalls.fetch_add(1) + 1;
+                if (n < 5) {
+                    HttpResp r;
+                    r.status = 403;
+                    r.body = kRateLimitBody;
+                    return r;
+                }
+                HttpResp r;
+                r.status = 200;
+                r.location = "https://www.googleapis.com/upload/session/abc";
+                return r;
+            }
+            if (std::string(method) == "PUT" && path == "https://www.googleapis.com/upload/session/abc") {
+                return JsonOk(R"({"id":"big_id","md5Checksum":"abc"})");
+            }
+            HttpResp r;
+            r.status = 404;
+            return r;
+        });
+    GoogleDriveProvider p;
+    p.SetBackoffUnitMsForTest(0);
+    p.InitForTest(std::move(tr), std::make_unique<MockTokenStore>());
+
+    std::vector<uint8_t> bigData(5 * 1024 * 1024 + 16, 0x42);
+    CHECK(p.Upload("123/456/big.bin", bigData.data(), bigData.size()));
+    CHECK(initCalls.load() == 5);
+}
+
 } // namespace
 
 int main() {
@@ -1123,6 +1373,10 @@ int main() {
     TestChangesApiEvictsModifiedStateAndDiscoversNewApp();
     TestFindFileSortsByModifiedTimeLocallyWithoutOrderBy();
     TestChangesApiCachesAndEvictsStatsJson();
+    TestFreshlyCreatedFolderSkipsChildLookups();
+    TestDeleteUsesListedFolderCache();
+    TestChangesApiKeepsCacheOnSelfUploadMd5Match();
+    TestResumableUploadRetriesFiveTimes();
 
     if (g_failures == 0) {
         std::printf("ALL google_drive_tests PASSED\n");

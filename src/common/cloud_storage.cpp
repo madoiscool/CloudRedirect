@@ -78,8 +78,8 @@ static std::unordered_map<uint64_t, BlobIndex> g_blobIndex; // key = (accountId<
 static std::mutex                                            g_durableBlobsMutex;
 static std::unordered_map<uint64_t, std::unordered_set<std::string>> g_durableBlobs; // (acct<<32|app) -> {sha1hex}
 
-static void RecordDurableBlobShas(uint32_t accountId, uint32_t appId,
-                                  const std::vector<std::string>& shaHexes) {
+void RecordDurableBlobShas(uint32_t accountId, uint32_t appId,
+                           const std::vector<std::string>& shaHexes) {
     if (shaHexes.empty()) return;
     uint64_t key = (static_cast<uint64_t>(accountId) << 32) | appId;
     std::lock_guard<std::mutex> lk(g_durableBlobsMutex);
@@ -170,6 +170,16 @@ bool IsShuttingDown() {
 static std::atomic<int>     g_foregroundSyncCount{0};
 static std::mutex           g_foregroundSyncMutex;
 static std::condition_variable g_foregroundSyncCV;
+
+bool IsProviderRecentlyRateLimited(int windowSeconds) {
+    InflightSyncScope guard;
+    if (!guard || !g_provider) return false;
+    return g_provider->IsRecentlyRateLimited(windowSeconds);
+}
+
+bool IsForegroundSyncActive() {
+    return g_foregroundSyncCount.load(std::memory_order_seq_cst) > 0;
+}
 
 ForegroundSyncScope::ForegroundSyncScope() {
     g_foregroundSyncCount.fetch_add(1, std::memory_order_seq_cst);
@@ -2053,6 +2063,7 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
     std::vector<ICloudProvider::FileInfo> remoteBlobs;
     bool fromCache = GetCachedBlobListing(accountId, appId, remoteBlobs);
     if (!fromCache) {
+        if (!WaitForForegroundSyncIdle("GC (pre-list)")) return -1;
         bool complete = false;
         if (!g_provider->ListChecked(blobPrefix, remoteBlobs, &complete) || !complete) {
             LOG("[GC] app=%u: listing incomplete or failed, refusing GC", appId);
@@ -2217,6 +2228,7 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
 
     int deleted = 0;
     for (const auto& path : orphans) {
+        if (!WaitForForegroundSyncIdle("GC (delete)")) break;
         if (g_provider->Remove(path)) {
             ++deleted;
         } else {

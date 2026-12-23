@@ -103,6 +103,9 @@ public:
     bool Init(const std::string& configPath) override;
     void Shutdown() override;
     bool IsAuthenticated() const override;
+    bool IsRecentlyRateLimited(int windowSeconds = 120) const override {
+        return WasRecentlyRateLimited(windowSeconds);
+    }
 
     // Test hooks for unit tests using mock transport/token store.
     void InitForTest(std::unique_ptr<IHttpTransport> transport,

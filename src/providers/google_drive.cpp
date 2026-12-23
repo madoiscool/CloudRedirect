@@ -26,6 +26,109 @@ using HttpUtil::Iso8601ToUnix;
 using HttpUtil::UnixToIso8601;
 using HttpUtil::HttpResp;
 
+namespace {
+
+// Portable RFC 1321 MD5 returning 32-char lowercase hex (matches Drive's md5Checksum).
+std::string ComputeMd5Hex(const uint8_t* data, size_t len) {
+    static constexpr uint32_t kShifts[64] = {
+        7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,
+        5,  9, 14, 20,  5,  9, 14, 20,  5,  9, 14, 20,  5,  9, 14, 20,
+        4, 11, 16, 23,  4, 11, 16, 23,  4, 11, 16, 23,  4, 11, 16, 23,
+        6, 10, 15, 21,  6, 10, 15, 21,  6, 10, 15, 21,  6, 10, 15, 21
+    };
+    static constexpr uint32_t kTable[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+        0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+        0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+        0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+        0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+        0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+        0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+        0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+        0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+        0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+        0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+    };
+
+    uint32_t h0 = 0x67452301u;
+    uint32_t h1 = 0xefcdab89u;
+    uint32_t h2 = 0x98badcfeu;
+    uint32_t h3 = 0x10325476u;
+
+    uint64_t bitLen = static_cast<uint64_t>(len) * 8u;
+    size_t paddedLen = ((len + 8u) / 64u + 1u) * 64u;
+    std::vector<uint8_t> msg(paddedLen, 0);
+    if (len > 0 && data != nullptr) {
+        std::memcpy(msg.data(), data, len);
+    }
+    msg[len] = 0x80u;
+    for (int i = 0; i < 8; ++i) {
+        msg[paddedLen - 8u + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((bitLen >> (i * 8)) & 0xffu);
+    }
+
+    auto rotl = [](uint32_t x, uint32_t c) -> uint32_t {
+        return (x << c) | (x >> (32u - c));
+    };
+
+    for (size_t offset = 0; offset < paddedLen; offset += 64u) {
+        uint32_t w[16];
+        for (size_t i = 0; i < 16; ++i) {
+            size_t p = offset + i * 4u;
+            w[i] = static_cast<uint32_t>(msg[p]) |
+                   (static_cast<uint32_t>(msg[p + 1u]) << 8) |
+                   (static_cast<uint32_t>(msg[p + 2u]) << 16) |
+                   (static_cast<uint32_t>(msg[p + 3u]) << 24);
+        }
+
+        uint32_t a = h0, b = h1, c = h2, d = h3;
+        for (uint32_t i = 0; i < 64u; ++i) {
+            uint32_t f = 0, g = 0;
+            if (i < 16u) {
+                f = (b & c) | ((~b) & d);
+                g = i;
+            } else if (i < 32u) {
+                f = (d & b) | ((~d) & c);
+                g = (5u * i + 1u) % 16u;
+            } else if (i < 48u) {
+                f = b ^ c ^ d;
+                g = (3u * i + 5u) % 16u;
+            } else {
+                f = c ^ (b | (~d));
+                g = (7u * i) % 16u;
+            }
+            uint32_t temp = d;
+            d = c;
+            c = b;
+            b = b + rotl(a + f + kTable[i] + w[g], kShifts[i]);
+            a = temp;
+        }
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+    }
+
+    uint32_t words[4] = {h0, h1, h2, h3};
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(32, '0');
+    for (size_t i = 0; i < 4; ++i) {
+        for (size_t b = 0; b < 4; ++b) {
+            uint8_t byte = static_cast<uint8_t>((words[i] >> (b * 8)) & 0xffu);
+            out[(i * 4 + b) * 2] = kHex[(byte >> 4) & 0x0fu];
+            out[(i * 4 + b) * 2 + 1] = kHex[byte & 0x0fu];
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 // clasp (Google's Apps Script CLI) OAuth credentials
 static constexpr const char* CLIENT_ID =
     "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8cvbn0.apps.googleusercontent.com";
@@ -134,7 +237,9 @@ void GoogleDriveProvider::LoadIdCache() {
         if (meta.type == Json::Type::Object) {
             for (const auto& [k, v] : meta.objVal) {
                 if (v.type == Json::Type::String && !v.strVal.empty()) {
-                    m_metaContentCache[k] = v.strVal;
+                    std::string md5 = ComputeMd5Hex(
+                        reinterpret_cast<const uint8_t*>(v.strVal.data()), v.strVal.size());
+                    m_metaContentCache[k] = {v.strVal, std::move(md5)};
                 }
             }
         }
@@ -210,7 +315,7 @@ void GoogleDriveProvider::SaveIdCache(bool force) {
         n = 0;
         for (const auto& [k, v] : m_metaContentCache) {
             if (++n > 256) break;
-            meta.objVal[k] = Json::String(v);
+            meta.objVal[k] = Json::String(v.content);
         }
         root.objVal["meta_cache"] = std::move(meta);
 
@@ -281,6 +386,7 @@ bool GoogleDriveProvider::EnsureChangesSynced() {
         std::string id;
         std::string name;
         std::string mimeType;
+        std::string md5Checksum;
         bool trashed = false;
         std::vector<std::string> parents;
     };
@@ -289,7 +395,7 @@ bool GoogleDriveProvider::EnsureChangesSynced() {
 
     do {
         std::string url = "/drive/v3/changes?pageToken=" + UrlEncode(pageToken) +
-                          "&fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,parents,trashed))&pageSize=100";
+                          "&fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,parents,trashed,md5Checksum))&pageSize=100";
         auto r = ApiGet(url);
         if (r.status == 400 || r.status == 404 || r.status == 410) {
             LOG("[GDrive] Changes token invalid/expired (HTTP %d); resetting cache", r.status);
@@ -320,6 +426,7 @@ bool GoogleDriveProvider::EnsureChangesSynced() {
                     entry.id = f["id"].str();
                     entry.name = f["name"].str();
                     entry.mimeType = f["mimeType"].str();
+                    entry.md5Checksum = f["md5Checksum"].str();
                     entry.trashed = f["trashed"].boolean();
                     const auto& parents = f["parents"];
                     if (parents.type == Json::Type::Array) {
@@ -354,35 +461,52 @@ bool GoogleDriveProvider::EnsureChangesSynced() {
             }
         }
 
+        auto maybeEvictMeta = [&](const std::string& targetId, const std::string& remoteMd5) {
+            if (targetId.empty()) return;
+            auto cit = m_metaContentCache.find(targetId);
+            if (cit == m_metaContentCache.end()) return;
+            if (remoteMd5.empty() || cit->second.md5Checksum.empty() ||
+                cit->second.md5Checksum != remoteMd5) {
+                m_metaContentCache.erase(cit);
+            }
+        };
+
         for (const auto& ch : collected) {
-            if (!ch.fileId.empty()) {
-                m_metaContentCache.erase(ch.fileId);
-            }
-            if (!ch.id.empty()) {
-                m_metaContentCache.erase(ch.id);
-            }
             if (ch.removed || ch.trashed) {
+                if (!ch.fileId.empty()) m_metaContentCache.erase(ch.fileId);
+                if (!ch.id.empty()) m_metaContentCache.erase(ch.id);
                 std::string targetId = !ch.fileId.empty() ? ch.fileId : ch.id;
                 if (!targetId.empty()) {
                     InvalidateFileByIdLocked(targetId);
                     InvalidateFolderById(targetId);
                 }
-            } else if (ch.hasFile && !ch.id.empty() && !ch.name.empty()) {
-                bool isFolder = (ch.mimeType == "application/vnd.google-apps.folder");
-                for (const auto& parentId : ch.parents) {
-                    if (isFolder) {
-                        auto ait = acctFolderToId.find(parentId);
-                        if (ait != acctFolderToId.end() && isAllDigits(ch.name)) {
-                            std::string appKey = "app_" + ait->second + "_" + ch.name;
-                            m_folders[appKey] = ch.id;
-                            m_missingFolders.erase(appKey);
+            } else {
+                maybeEvictMeta(ch.fileId, ch.md5Checksum);
+                if (ch.id != ch.fileId) maybeEvictMeta(ch.id, ch.md5Checksum);
+
+                if (ch.hasFile && !ch.id.empty() && !ch.name.empty()) {
+                    bool isFolder = (ch.mimeType == "application/vnd.google-apps.folder");
+                    for (const auto& parentId : ch.parents) {
+                        auto lit = m_listedFolders.find(parentId);
+                        if (lit != m_listedFolders.end()) {
+                            lit->second.freshlyCreated = false;
+                            lit->second.hasItems = false;
+                            lit->second.items.clear();
                         }
-                        m_folders[BuildChildCacheKey(parentId, ch.name)] = ch.id;
-                    } else {
-                        auto key = BuildChildCacheKey(parentId, ch.name);
-                        if (!key.empty()) {
-                            m_files[key] = ch.id;
-                            m_missingFiles.erase(key);
+                        if (isFolder) {
+                            auto ait = acctFolderToId.find(parentId);
+                            if (ait != acctFolderToId.end() && isAllDigits(ch.name)) {
+                                std::string appKey = "app_" + ait->second + "_" + ch.name;
+                                m_folders[appKey] = ch.id;
+                                m_missingFolders.erase(appKey);
+                            }
+                            m_folders[BuildChildCacheKey(parentId, ch.name)] = ch.id;
+                        } else {
+                            auto key = BuildChildCacheKey(parentId, ch.name);
+                            if (!key.empty()) {
+                                m_files[key] = ch.id;
+                                m_missingFiles.erase(key);
+                            }
                         }
                     }
                 }
@@ -530,6 +654,59 @@ bool GoogleDriveProvider::IsKnownMissingInListedFolder(const std::string& folder
     }
     if (it->second.duplicateFiles.count(name) > 0) return false;
     return m_files.count(key) == 0;
+}
+
+bool GoogleDriveProvider::IsKnownEmptyFreshFolderChild(const std::string& folderId,
+                                                       const std::string& name,
+                                                       bool isFolder) {
+    if (folderId.empty() || name.empty()) return false;
+    static constexpr auto kFreshFolderTTL = std::chrono::seconds(60);
+    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+    auto it = m_listedFolders.find(folderId);
+    if (it == m_listedFolders.end() || !it->second.freshlyCreated) return false;
+    if (std::chrono::steady_clock::now() - it->second.listedAt >= kFreshFolderTTL) {
+        it->second.freshlyCreated = false;
+        return false;
+    }
+    auto key = BuildChildCacheKey(folderId, name);
+    if (isFolder) {
+        if (it->second.duplicateFolders.count(name) > 0) return false;
+        return m_folders.count(key) == 0;
+    }
+    if (it->second.duplicateFiles.count(name) > 0) return false;
+    return m_files.count(key) == 0;
+}
+
+bool GoogleDriveProvider::TryGetUniqueCachedFileIdFromListedFolder(
+    const std::string& parentId, const std::string& leafName, std::string& outFileId) {
+    if (parentId.empty() || leafName.empty()) return false;
+    static constexpr auto kListingTTL = std::chrono::seconds(60);
+    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+    auto lit = m_listedFolders.find(parentId);
+    if (lit == m_listedFolders.end()) return false;
+    if (std::chrono::steady_clock::now() - lit->second.listedAt >= kListingTTL) {
+        m_listedFolders.erase(lit);
+        return false;
+    }
+    if (lit->second.duplicateFiles.count(leafName) > 0) return false;
+    auto key = BuildChildCacheKey(parentId, leafName);
+    auto fit = m_files.find(key);
+    if (fit == m_files.end() || fit->second.empty()) return false;
+    outFileId = fit->second;
+    return true;
+}
+
+bool GoogleDriveProvider::TryGetCachedFolderListingForRateLimit(
+    const std::string& folderId, std::vector<DriveFileInfo>& outItems) {
+    if (folderId.empty()) return false;
+    static constexpr auto kPartialWalkCacheTTL = std::chrono::seconds(45);
+    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+    auto lit = m_listedFolders.find(folderId);
+    if (lit == m_listedFolders.end() || !lit->second.hasItems) return false;
+    if (std::chrono::steady_clock::now() - lit->second.listedAt >= kPartialWalkCacheTTL)
+        return false;
+    outItems = lit->second.items;
+    return true;
 }
 
 bool GoogleDriveProvider::IsKnownMissingFile(const std::string& parentId,
@@ -955,6 +1132,26 @@ std::string GoogleDriveProvider::CreateDriveFolder(const std::string& name,
         return {};
     }
     auto id = Json::Parse(r.body)["id"].str();
+    if (!id.empty()) {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        ListedFolderInfo freshInfo;
+        freshInfo.listedAt = std::chrono::steady_clock::now();
+        freshInfo.freshlyCreated = true;
+        freshInfo.hasItems = true;
+        m_listedFolders[id] = std::move(freshInfo);
+        if (!parentId.empty()) {
+            auto childKey = BuildChildCacheKey(parentId, name);
+            if (!childKey.empty()) {
+                m_folders[childKey] = id;
+                m_cacheDirty = true;
+            }
+            auto pit = m_listedFolders.find(parentId);
+            if (pit != m_listedFolders.end()) {
+                pit->second.hasItems = false;
+                pit->second.items.clear();
+            }
+        }
+    }
     LOG("[GDrive] CreateFolder '%s' -> %s (HTTP %d)", name.c_str(), id.c_str(), r.status);
     return id;
 }
@@ -1097,7 +1294,12 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
             }
 
             std::string id;
-            auto status = FindDriveFolderStatus(seg, current, &id);
+            LookupStatus status;
+            if (create && IsKnownEmptyFreshFolderChild(current, seg, /*isFolder=*/true)) {
+                status = LookupStatus::Missing;
+            } else {
+                status = FindDriveFolderStatus(seg, current, &id);
+            }
             if (status == LookupStatus::Error) return LookupStatus::Error;
             if (status == LookupStatus::Missing) {
                 if (!create) return LookupStatus::Missing;
@@ -1190,6 +1392,8 @@ GoogleDriveProvider::ListFolder(const std::string& folderId, bool* ok) {
         InvalidateFilesInFolder(folderId);
         ListedFolderInfo listedInfo;
         listedInfo.listedAt = std::chrono::steady_clock::now();
+        listedInfo.hasItems = true;
+        listedInfo.items = result;
         for (const auto& [name, count] : fileCounts) {
             if (count > 1) listedInfo.duplicateFiles.insert(name);
         }
@@ -1226,7 +1430,13 @@ bool GoogleDriveProvider::ListRecursive(const std::string& folderId, const std::
         return true;
     }
     bool ok = false;
-    auto items = ListFolder(folderId, &ok);
+    std::vector<DriveFileInfo> items;
+    if (WasRecentlyRateLimited(120) &&
+        TryGetCachedFolderListingForRateLimit(folderId, items)) {
+        ok = true;
+    } else {
+        items = ListFolder(folderId, &ok);
+    }
     if (!ok) return false;
     for (auto& item : items) {
         std::string path = prefix.empty() ? item.name : prefix + "/" + item.name;
@@ -1505,10 +1715,10 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
     std::string path;
     const char* method;
     if (existingId.empty()) {
-        path = "/upload/drive/v3/files?uploadType=multipart&fields=id";
+        path = "/upload/drive/v3/files?uploadType=multipart&fields=id,md5Checksum";
         method = "POST";
     } else {
-        path = "/upload/drive/v3/files/" + existingId + "?uploadType=multipart&fields=id";
+        path = "/upload/drive/v3/files/" + existingId + "?uploadType=multipart&fields=id,md5Checksum";
         method = "PATCH";
     }
 
@@ -1518,11 +1728,16 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
 
     HttpResp r;
     static thread_local std::mt19937 rng{std::random_device{}()};
+    static constexpr int kRateLimitMultipliers[] = {1, 3, 7, 15};
+    bool lastAttemptRateLimited = false;
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (IsShuttingDown()) return UploadStatus::Error;
         if (attempt > 0) {
             int unit = BackoffUnitMs();
-            int baseMs = unit * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
+            int mult = lastAttemptRateLimited
+                           ? kRateLimitMultipliers[(std::min)(attempt - 1, 3)]
+                           : (1 << (attempt - 1));
+            int baseMs = unit * mult; // RL: 1s, 3s, 7s, 15s; timeout: 1s, 2s, 4s, 8s
             int jitter = (baseMs > 1) ? std::uniform_int_distribution<int>(0, baseMs / 2)(rng) : 0;
             int delayMs = baseMs + jitter;
             if (delayMs > 0) {
@@ -1547,6 +1762,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
                 RecordApiSuccess();
             break;
         }
+        lastAttemptRateLimited = rateLimited;
         if (rateLimited)
             RecordRateLimit(r);
         LOG("[GDrive] Upload %s (attempt %d, HTTP %d)",
@@ -1566,14 +1782,27 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
         LOG("[GDrive] Upload '%s' failed: HTTP %d", name.c_str(), r.status);
         return UploadStatus::Error;
     }
-    auto uploadedId = Json::Parse(r.body)["id"].str();
+    auto uploadJson = Json::Parse(r.body);
+    auto uploadedId = uploadJson["id"].str();
+    auto uploadedMd5 = uploadJson["md5Checksum"].str();
     std::string finalId = !uploadedId.empty() ? uploadedId : existingId;
     if (!finalId.empty()) {
         CacheFileChild(folderId, name, finalId);
         {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+            auto lit = m_listedFolders.find(folderId);
+            if (lit != m_listedFolders.end()) {
+                lit->second.hasItems = false;
+                lit->second.items.clear();
+            }
             if (IsCacheableMetadata(name, data, len) && !m_changesToken.empty()) {
-                m_metaContentCache[finalId].assign(reinterpret_cast<const char*>(data), len);
+                std::string finalMd5 = !uploadedMd5.empty()
+                                           ? std::move(uploadedMd5)
+                                           : ComputeMd5Hex(data, len);
+                m_metaContentCache[finalId] = {
+                    std::string(reinterpret_cast<const char*>(data), len),
+                    std::move(finalMd5)
+                };
             } else {
                 m_metaContentCache.erase(finalId);
             }
@@ -1597,10 +1826,10 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     std::string initPath;
     const char* method;
     if (existingId.empty()) {
-        initPath = "/upload/drive/v3/files?uploadType=resumable&fields=id";
+        initPath = "/upload/drive/v3/files?uploadType=resumable&fields=id,md5Checksum";
         method = "POST";
     } else {
-        initPath = "/upload/drive/v3/files/" + existingId + "?uploadType=resumable&fields=id";
+        initPath = "/upload/drive/v3/files/" + existingId + "?uploadType=resumable&fields=id,md5Checksum";
         method = "PATCH";
     }
 
@@ -1611,11 +1840,24 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
         "X-Upload-Content-Length: " + std::to_string(len)
     };
 
+    static constexpr int kRateLimitMultipliers[] = {1, 3, 7, 15};
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    auto computeBackoffMs = [&](int attempt, bool wasRateLimited) -> int {
+        int unit = BackoffUnitMs();
+        int mult = wasRateLimited
+                       ? kRateLimitMultipliers[(std::min)(attempt - 1, 3)]
+                       : (1 << (attempt - 1));
+        int baseMs = unit * mult;
+        int jitter = (baseMs > 1) ? std::uniform_int_distribution<int>(0, baseMs / 2)(rng) : 0;
+        return baseMs + jitter;
+    };
+
     HttpResp initResp;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    bool initRateLimited = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
         if (IsShuttingDown()) return UploadStatus::Error;
         if (attempt > 0) {
-            int delayMs = BackoffUnitMs() * attempt;
+            int delayMs = computeBackoffMs(attempt, initRateLimited);
             if (delayMs > 0 && !SleepInterruptible(delayMs)) return UploadStatus::Error;
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
@@ -1633,6 +1875,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
                 RecordApiSuccess();
             break;
         }
+        initRateLimited = true;
         RecordRateLimit(initResp);
         LOG("[GDrive] Rate limited (resumable init attempt %d), backing off",
             attempt + 1);
@@ -1663,10 +1906,11 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     };
 
     HttpResp dataResp;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    bool dataRateLimited = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
         if (IsShuttingDown()) return UploadStatus::Error;
         if (attempt > 0) {
-            int delayMs = BackoffUnitMs() * attempt * 2;
+            int delayMs = computeBackoffMs(attempt, dataRateLimited);
             if (delayMs > 0 && !SleepInterruptible(delayMs)) return UploadStatus::Error;
         }
         ThrottleApiCall();
@@ -1681,6 +1925,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
             break;
         }
         bool rateLimited = IsRateLimited(dataResp.status, dataResp.body);
+        dataRateLimited = rateLimited;
         if (rateLimited) RecordRateLimit(dataResp);
         if (!rateLimited && dataResp.status != 0 && dataResp.status != 503) break;
         LOG("[GDrive] Resumable upload '%s' retry %d (HTTP %d)",
@@ -1701,14 +1946,27 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
         return UploadStatus::Error;
     }
 
-    auto uploadedId = Json::Parse(dataResp.body)["id"].str();
+    auto uploadJson = Json::Parse(dataResp.body);
+    auto uploadedId = uploadJson["id"].str();
+    auto uploadedMd5 = uploadJson["md5Checksum"].str();
     std::string finalId = !uploadedId.empty() ? uploadedId : existingId;
     if (!finalId.empty()) {
         CacheFileChild(folderId, name, finalId);
         {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+            auto lit = m_listedFolders.find(folderId);
+            if (lit != m_listedFolders.end()) {
+                lit->second.hasItems = false;
+                lit->second.items.clear();
+            }
             if (IsCacheableMetadata(name, data, len) && !m_changesToken.empty()) {
-                m_metaContentCache[finalId].assign(reinterpret_cast<const char*>(data), len);
+                std::string finalMd5 = !uploadedMd5.empty()
+                                           ? std::move(uploadedMd5)
+                                           : ComputeMd5Hex(data, len);
+                m_metaContentCache[finalId] = {
+                    std::string(reinterpret_cast<const char*>(data), len),
+                    std::move(finalMd5)
+                };
             } else {
                 m_metaContentCache.erase(finalId);
             }
@@ -1787,6 +2045,10 @@ void GoogleDriveProvider::MergeDuplicateFolder(const std::string& keepId,
 
 bool GoogleDriveProvider::DeleteById(const std::string& fileId) {
     auto r = ApiRequest("DELETE", "/drive/v3/files/" + fileId, "", "");
+    if (r.status == 404) {
+        LOG("[GDrive] DeleteById %s: already gone (HTTP 404)", fileId.c_str());
+        return true;
+    }
     if (r.status < 200 || r.status >= 300) {
         LOG("[GDrive] DeleteById %s: HTTP %d body=%s",
             fileId.c_str(), r.status, r.body.substr(0, 200).c_str());
@@ -1834,6 +2096,19 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolvePath(uint32_t acco
         }
     }
     if (needAppPrefetch) {
+        bool freshEmpty = false;
+        if (dirPart.empty()) {
+            freshEmpty = IsKnownEmptyFreshFolderChild(appFolder, outLeafName, /*isFolder=*/false);
+        } else {
+            size_t firstSlash = dirPart.find('/');
+            std::string firstSeg = (firstSlash != std::string::npos)
+                                       ? dirPart.substr(0, firstSlash)
+                                       : dirPart;
+            freshEmpty = IsKnownEmptyFreshFolderChild(appFolder, firstSeg, /*isFolder=*/true);
+        }
+        if (freshEmpty) needAppPrefetch = false;
+    }
+    if (needAppPrefetch) {
         PrefetchAppFolder(appFolder);
     }
 
@@ -1856,6 +2131,24 @@ bool GoogleDriveProvider::DoDriveDelete(uint32_t accountId, uint32_t appId,
     }
     if (status != LookupStatus::Exists) return false;
 
+    std::string cachedId;
+    if (TryGetUniqueCachedFileIdFromListedFolder(parentId, leafName, cachedId)) {
+        if (!DeleteById(cachedId)) return false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+            m_metaContentCache.erase(cachedId);
+            auto lit = m_listedFolders.find(parentId);
+            if (lit != m_listedFolders.end()) {
+                lit->second.hasItems = false;
+                lit->second.items.clear();
+            }
+            m_cacheDirty = true;
+        }
+        InvalidateFileChild(parentId, leafName);
+        LOG("[GDrive] Deleted %s for acct %u app %u", filename.c_str(), accountId, appId);
+        return true;
+    }
+
     auto duplicateLookup = FindDuplicateFileIdsInFolder(leafName, parentId);
     if (!duplicateLookup.ok) return false;
     if (duplicateLookup.ids.empty()) {
@@ -1871,6 +2164,11 @@ bool GoogleDriveProvider::DoDriveDelete(uint32_t accountId, uint32_t appId,
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             for (const auto& fileId : duplicateLookup.ids) {
                 m_metaContentCache.erase(fileId);
+            }
+            auto lit = m_listedFolders.find(parentId);
+            if (lit != m_listedFolders.end()) {
+                lit->second.hasItems = false;
+                lit->second.items.clear();
             }
             m_cacheDirty = true;
         }
@@ -1896,22 +2194,26 @@ bool GoogleDriveProvider::UploadInternal(const std::string& path,
         return false;
 
     auto existingId = GetCachedFileId(leafName, parentId);
+    bool knownEmptyFresh = existingId.empty() &&
+                           IsKnownEmptyFreshFolderChild(parentId, leafName, /*isFolder=*/false);
     if (skipIfExists) {
         if (!existingId.empty()) {
             if (outSkipped) *outSkipped = true;
             return true;
         }
-        std::string foundId;
-        auto findStatus = FindFileInFolderStatus(leafName, parentId, &foundId);
-        if (findStatus == LookupStatus::Error) {
-            LOG("[GDriveProvider] Upload FAILED (lookup error) %s", path.c_str());
-            return false;
+        if (!knownEmptyFresh) {
+            std::string foundId;
+            auto findStatus = FindFileInFolderStatus(leafName, parentId, &foundId);
+            if (findStatus == LookupStatus::Error) {
+                LOG("[GDriveProvider] Upload FAILED (lookup error) %s", path.c_str());
+                return false;
+            }
+            if (findStatus == LookupStatus::Exists) {
+                if (outSkipped) *outSkipped = true;
+                return true;
+            }
         }
-        if (findStatus == LookupStatus::Exists) {
-            if (outSkipped) *outSkipped = true;
-            return true;
-        }
-        // LookupStatus::Missing -> proceed directly to create without a second lookup.
+        // LookupStatus::Missing (or freshly created empty folder) -> create directly.
     }
 
     UploadStatus uploadStatus = UploadStatus::Error;
@@ -1934,7 +2236,7 @@ bool GoogleDriveProvider::UploadInternal(const std::string& path,
         }
     } else {
         std::string foundId;
-        if (!skipIfExists) {
+        if (!skipIfExists && !knownEmptyFresh) {
             auto findStatus = FindFileInFolderStatus(leafName, parentId, &foundId);
             if (findStatus == LookupStatus::Error) {
                 LOG("[GDriveProvider] Upload FAILED (lookup error) %s", path.c_str());
@@ -1943,10 +2245,10 @@ bool GoogleDriveProvider::UploadInternal(const std::string& path,
         }
         uploadStatus = UploadOrUpdate(leafName, parentId, data, len, 0, foundId);
         // Dedup check: delete stale copies if cross-PC race created duplicates.
-        // Skip for immutable CAS blobs and while recently rate-limited.
+        // Skip for immutable CAS blobs, freshly created empty folders, and while recently rate-limited.
         bool isBlob = (relFilename.rfind("blobs/", 0) == 0);
         if (uploadStatus == UploadStatus::Success && foundId.empty() &&
-            !isBlob && !WasRecentlyRateLimited()) {
+            !isBlob && !knownEmptyFresh && !WasRecentlyRateLimited()) {
             std::string verifiedId;
             FindFileInFolderStatus(leafName, parentId, &verifiedId);
         }
@@ -1974,7 +2276,7 @@ bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
     auto batchStart = std::chrono::steady_clock::now();
     uint64_t rlBefore = g_rateLimitHits.load(std::memory_order_relaxed);
 
-    static constexpr size_t kMaxParallel = 4;
+    static constexpr size_t kMaxParallel = 2;
     // Lower than native's 64MB: Drive throttles per connection, so capping in-flight
     // bytes keeps each blob above the request receive timeout on a home uplink.
     // Runtime-configurable (config.json "upload_inflight_mb"); default 24 MB.
@@ -2040,6 +2342,7 @@ bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
         }
     }
     size_t workerCount = (std::min)(byCount, byBytes);
+    if (WasRecentlyRateLimited()) workerCount = 1;
     if (workerCount < 1) workerCount = 1;
 
     std::vector<std::thread> pool;
@@ -2103,7 +2406,7 @@ bool GoogleDriveProvider::Download(const std::string& path,
                 std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
                 auto cit = m_metaContentCache.find(cachedId);
                 if (cit != m_metaContentCache.end()) {
-                    cachedContent = cit->second;
+                    cachedContent = cit->second.content;
                 }
             }
             if (!cachedContent.empty()) {
@@ -2122,8 +2425,11 @@ bool GoogleDriveProvider::Download(const std::string& path,
                 {
                     std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
                     if (!m_changesToken.empty()) {
-                        m_metaContentCache[cachedId].assign(
-                            reinterpret_cast<const char*>(outData.data()), outData.size());
+                        std::string md5 = ComputeMd5Hex(outData.data(), outData.size());
+                        m_metaContentCache[cachedId] = {
+                            std::string(reinterpret_cast<const char*>(outData.data()), outData.size()),
+                            std::move(md5)
+                        };
                         m_cacheDirty = true;
                     }
                 }
@@ -2167,8 +2473,11 @@ bool GoogleDriveProvider::Download(const std::string& path,
         {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             if (!m_changesToken.empty()) {
-                m_metaContentCache[fileId].assign(
-                    reinterpret_cast<const char*>(outData.data()), outData.size());
+                std::string md5 = ComputeMd5Hex(outData.data(), outData.size());
+                m_metaContentCache[fileId] = {
+                    std::string(reinterpret_cast<const char*>(outData.data()), outData.size()),
+                    std::move(md5)
+                };
                 m_cacheDirty = true;
             }
         }

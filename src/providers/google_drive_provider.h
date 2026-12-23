@@ -45,11 +45,27 @@ protected:
     int MaxConcurrentRequests() const override { return 3; }
 
 private:
+    struct DriveFileInfo {
+        std::string id;
+        std::string name;
+        int64_t modifiedTime = 0;
+        int64_t size = 0;
+        bool isFolder = false;
+    };
+
+    struct CachedMetaEntry {
+        std::string content;
+        std::string md5Checksum;
+    };
+
     // Google Drive folder/file ID cache
     struct ListedFolderInfo {
         std::chrono::steady_clock::time_point listedAt;
         std::unordered_set<std::string> duplicateFiles;
         std::unordered_set<std::string> duplicateFolders;
+        bool freshlyCreated = false;
+        bool hasItems = false;
+        std::vector<DriveFileInfo> items;
     };
     std::unordered_map<std::string, std::string> m_folders;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL
@@ -64,7 +80,7 @@ private:
     std::chrono::steady_clock::time_point m_changesSyncedAt{};
     bool m_changesSyncedOnce = false;
     std::unordered_set<uint32_t> m_persistedPrefetchedAccounts;
-    std::unordered_map<std::string, std::string> m_metaContentCache;
+    std::unordered_map<std::string, CachedMetaEntry> m_metaContentCache;
     bool m_cacheDirty = false;
     std::chrono::steady_clock::time_point m_lastCacheSave{};
     std::recursive_mutex m_folderMtx;
@@ -89,6 +105,13 @@ private:
     void RecordMissingFileChild(const std::string& parentId, const std::string& name);
     bool IsKnownMissingInListedFolder(const std::string& folderId, const std::string& name,
                                       bool isFolder);
+    bool IsKnownEmptyFreshFolderChild(const std::string& folderId, const std::string& name,
+                                      bool isFolder);
+    bool TryGetUniqueCachedFileIdFromListedFolder(const std::string& parentId,
+                                                  const std::string& leafName,
+                                                  std::string& outFileId);
+    bool TryGetCachedFolderListingForRateLimit(const std::string& folderId,
+                                               std::vector<DriveFileInfo>& outItems);
     bool IsKnownMissingFile(const std::string& parentId, const std::string& name);
     std::string GetCachedFileId(const std::string& name, const std::string& folderId);
     void InvalidateFileByIdLocked(const std::string& fileId);
@@ -117,14 +140,6 @@ private:
                                    std::string* outId, bool create);
 
     // File operations
-    struct DriveFileInfo {
-        std::string id;
-        std::string name;
-        int64_t modifiedTime = 0;
-        int64_t size = 0;
-        bool isFolder = false;
-    };
-
     struct RemoteFile {
         std::string id;
         std::string relativePath;

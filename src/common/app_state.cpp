@@ -72,6 +72,9 @@ namespace {
 struct PendingPublishEntry {
     uint64_t generation = 0;
     std::shared_future<void> fut;
+    bool releaseRequested = false;
+    uint64_t releaseClientId = 0;
+    std::shared_ptr<std::atomic<bool>> releaseHandled;
 };
 std::mutex& g_pendingPublishMtx = *new std::mutex();
 std::unordered_map<uint64_t, PendingPublishEntry>& g_pendingPublish =
@@ -85,7 +88,26 @@ void SetPendingPublish(uint32_t accountId, uint32_t appId,
     PendingPublishEntry entry;
     entry.generation = ++g_pendingPublishGen;
     entry.fut = std::move(fut);
+    entry.releaseHandled = std::make_shared<std::atomic<bool>>(false);
     g_pendingPublish[ServeCacheKey(accountId, appId)] = std::move(entry);
+}
+
+bool TryGetPendingPublishRelease(uint32_t accountId, uint32_t appId,
+                                 uint64_t& outClientId) {
+    std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
+    auto it = g_pendingPublish.find(ServeCacheKey(accountId, appId));
+    if (it == g_pendingPublish.end() || !it->second.releaseRequested)
+        return false;
+    outClientId = it->second.releaseClientId;
+    return true;
+}
+
+void MarkPendingPublishReleaseHandled(uint32_t accountId, uint32_t appId) {
+    std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
+    auto it = g_pendingPublish.find(ServeCacheKey(accountId, appId));
+    if (it != g_pendingPublish.end() && it->second.releaseHandled) {
+        it->second.releaseHandled->store(true, std::memory_order_release);
+    }
 }
 
 void WaitForPendingPublish(uint32_t accountId, uint32_t appId) {
@@ -366,6 +388,18 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
         if (!DeserializeState(json, state)) {
             LOG("[AppState] FetchCloudState app %u: parse failed", appId);
             return { StateFetchStatus::ParseFailed, {} };
+        }
+        // Mark blobs already committed in the canonical cloud manifest as durable
+        // so VerifyAndHealManifestForPublish only needs to verify newly changed blobs.
+        {
+            std::vector<std::string> shas;
+            shas.reserve(state.files.size());
+            for (const auto& [name, fe] : state.files) {
+                if (fe.sha.size() == 20)
+                    shas.push_back(ShaToHex(fe.sha));
+            }
+            if (!shas.empty())
+                RecordDurableBlobShas(accountId, appId, shas);
         }
         // cn>0 with empty files is valid (user deleted all saves).
         // AutoCloudImport repopulates from disk if local files exist.
@@ -690,10 +724,27 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
 }
 
 void ReleaseCloudSession(uint32_t accountId, uint32_t appId, uint64_t clientId) {
+    // Request that any pending publish clear the session lock in the same upload
+    // to avoid a redundant state.cloudredirect write right after CompleteBatch(pub).
+    std::shared_ptr<std::atomic<bool>> handled;
+    {
+        std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
+        auto it = g_pendingPublish.find(ServeCacheKey(accountId, appId));
+        if (it != g_pendingPublish.end()) {
+            it->second.releaseRequested = true;
+            it->second.releaseClientId = clientId;
+            handled = it->second.releaseHandled;
+        }
+    }
     // Wait for any deferred CompleteBatch publish to land before releasing the
     // session. This ensures the cloud state is durable (at the batch CN) before
     // another machine can acquire and fetch it.
     WaitForPendingPublish(accountId, appId);
+    if (handled && handled->load(std::memory_order_acquire)) {
+        LOG("[AppState] ReleaseCloudSession app %u: session already cleared by pending publish (client=%llu)",
+            appId, (unsigned long long)clientId);
+        return;
+    }
 
     // Sync mutex: serialize state RMW to prevent interleaved publishes.
     auto syncMtx = AcquireAppSyncMutex(accountId, appId);

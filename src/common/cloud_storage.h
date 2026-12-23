@@ -85,6 +85,16 @@ void NotifyAuthFailure(const std::string& providerName);
 // True once ShutdownProvider is called; checked between retry iterations.
 bool IsShuttingDown();
 
+// Record CAS SHA-1 hex strings known to already be durable in the cloud.
+void RecordDurableBlobShas(uint32_t accountId, uint32_t appId,
+                           const std::vector<std::string>& shaHexes);
+
+// True if the active provider hit a rate limit within windowSeconds.
+bool IsProviderRecentlyRateLimited(int windowSeconds = 120);
+
+// True while a foreground sync (e.g. launch intent) is active.
+bool IsForegroundSyncActive();
+
 // Internal: shared with manifest_store.cpp and token_store.cpp.
 struct InflightSyncScope {
     bool entered = false;
